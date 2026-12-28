@@ -4,12 +4,12 @@
 
 namespace MaxNavEditing
 {
-void UpdateAnchors(AMaxNavWorldSettings& Settings)
+void UpdateAnchors(UMaxNavigationSourceData& Settings)
 {
 	Settings.RefreshNavigationMetadata();
 }
 
-void SyncTargets(AMaxNavWorldSettings& Settings)
+void SyncTargets(UMaxNavigationSourceData& Settings)
 {
 	for (FPoint* Node : Settings.NavigationPoints)
 	{
@@ -28,7 +28,7 @@ void SyncTargets(AMaxNavWorldSettings& Settings)
 	}
 }
 
-void Moved(AMaxNavWorldSettings& Settings, const TArray<FPoint*>& Selection)
+void Moved(UMaxNavigationSourceData& Settings, const TArray<FPoint*>& Selection)
 {
 	for (FPoint* Node : Selection)
 	{

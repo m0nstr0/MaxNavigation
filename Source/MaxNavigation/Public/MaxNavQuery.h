@@ -23,6 +23,7 @@ struct MAXNAVIGATION_API FMaxNavRequest
 	bool bAllowPartial = false;
 	const UObject* Owner = nullptr;
 	uint32 MoveId = 0;
+	FSharedConstNavQueryFilter Filter = nullptr;
 };
 
 /** A contiguous range of waypoints or polygons within one route, indexed by the returned path points. */
@@ -81,7 +82,7 @@ public:
 	using FBlocked = TFunction<bool(FVector, FVector, bool)>;
 
 	/** Resolve project, map and highest priority containing volume at the feet. */
-	static FMaxNavPolicy Resolve(const UWorld& World, const FVector& Feet);
+	static FMaxNavPolicy Resolve(const UWorld& World, const FVector& Feet, int32 AgentIndex = 0);
 
 	/** Search the configured provider first. A valid fallback must obey the same hard restrictions. */
 	static FMaxNavResult Select(const FMaxNavPolicy& Policy, const FMaxNavRequest& Query, const FSearch& Graph, const FSearch& Mesh);
@@ -93,5 +94,5 @@ public:
 	static FMaxNavResult FindWithProviders(UWorld& World, const FMaxNavRequest& Query, const IMaxNavPathProvider& Graph, const IMaxNavPathProvider& Mesh, FBlocked Blocked = {});
 
 	/** Regenerate safe handoffs. Preserve explicit edits and reject vertically ambiguous candidates. */
-	static int32 BuildTransitions(AMaxNavWorldSettings& Level);
+	static int32 BuildTransitions(UMaxNavigationSourceData& Level);
 };

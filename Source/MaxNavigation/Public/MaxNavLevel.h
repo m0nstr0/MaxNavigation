@@ -2,8 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "Engine/TargetPoint.h"
+#include "AI/Navigation/NavAgentSelector.h"
+#include "Engine/AssetUserData.h"
 #include "GameFramework/WorldSettings.h"
-#include "GameFramework/Volume.h"
+#include "NavMesh/NavMeshBoundsVolume.h"
+#include "NavigationData.h"
 #include "MaxNavLevel.generated.h"
 
 /** Select the provider in a project, map or 3D region. */
@@ -26,7 +29,6 @@ enum class EMaxRoutePriority : uint8
 
 /** Named targets can retain references from gameplay scripts. */
 UCLASS(Blueprintable)
-
 class MAXNAVIGATION_API AMaxNavWaypointBase : public ATargetPoint
 {
 	GENERATED_BODY()
@@ -39,7 +41,6 @@ public:
 
 /** Persistent floor marker, in world centimetres. A subclass may supply level-specific metadata. */
 UCLASS(BlueprintType, Blueprintable, EditInlineNew)
-
 class MAXNAVIGATION_API UMaxNavPointBase : public UObject
 {
 	GENERATED_BODY()
@@ -97,7 +98,6 @@ public:
 
 /** Authored entry to a surface. Polygon handles are resolved for the current navmesh revision. */
 USTRUCT(BlueprintType)
-
 struct MAXNAVIGATION_API FMaxNavTransition
 {
 	GENERATED_BODY()
@@ -118,14 +118,57 @@ struct MAXNAVIGATION_API FMaxNavTransition
 	bool bAutomatic = false;
 };
 
-/** Optional level storage. Projects without a graph can keep their existing world settings. */
-UCLASS()
+/** Directed seam between independently saved levels. Unloaded or ambiguous endpoints disable the seam. */
+USTRUCT(BlueprintType)
+struct MAXNAVIGATION_API FMaxNavLevelLink
+{
+	GENERATED_BODY()
 
-class MAXNAVIGATION_API AMaxNavWorldSettings : public AWorldSettings
+	UPROPERTY(EditAnywhere, Category = "Link")
+	FGuid From;
+
+	UPROPERTY(EditAnywhere, Category = "Link")
+	FGuid To;
+};
+
+/** Optional level storage. Projects without a graph can keep their existing world settings. */
+UCLASS(BlueprintType)
+class MAXNAVIGATION_API UMaxNavigationSourceData : public UAssetUserData
 {
 	GENERATED_BODY()
 
 public:
+	/** Read without modifying packages. The default lookup addresses the persistent level. */
+	static UMaxNavigationSourceData* Find(const UWorld* World);
+	static UMaxNavigationSourceData* FindOnLevel(ULevel* Level);
+
+	/** Called only by explicit authoring or import operations. */
+	static UMaxNavigationSourceData* Edit(ULevel& Level, UClass* SourceClass = nullptr);
+
+	/** The owning level remains stable when Recast discards and rebuilds its data. */
+	ULevel* GetLevel() const;
+	virtual UWorld* GetWorld() const override;
+
+	UPROPERTY(VisibleAnywhere, Category = "Max Navigation")
+	int32 SchemaVersion = 2;
+
+	/** Only selected stock Recast agents use this graph. Custom providers keep their own implementation. */
+	UPROPERTY(EditAnywhere, Category = "Max Navigation")
+	FNavAgentSelector GraphAgents;
+
+	/** Prepare the persistent world even when all points belong to streamed levels. */
+	UPROPERTY(EditAnywhere, Category = "Max Navigation")
+	bool bIncludeStreamingLevels = false;
+
+	/** Store cross-level edges on the persistent graph without hard references to sublevels. */
+	UPROPERTY(EditAnywhere, Category = "Max Navigation", meta = (EditCondition = "bIncludeStreamingLevels"))
+	TArray<FMaxNavLevelLink> LevelLinks;
+
+	bool HasGraph() const
+	{
+		return bIncludeStreamingLevels || !NavigationPoints.IsEmpty();
+	}
+
 	UPROPERTY(Instanced, BlueprintReadOnly, Category = "Navigation")
 	TArray<TObjectPtr<UMaxNavPointBase>> NavigationPoints;
 
@@ -137,6 +180,12 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Max Navigation")
 	TArray<FMaxNavTransition> Transitions;
+
+	/** A project may process explicitly typed gameplay paths on the game thread. */
+	virtual bool SearchSpecialPath(const FPathFindingQuery& Query, FPathFindingResult& Out)
+	{
+		return false;
+	}
 
 	/** Minimum data class required by the game. */
 	virtual UClass* PointBase() const
@@ -155,8 +204,7 @@ public:
 
 /** Override routing in a spatial region. Higher priority wins, then strictly nested bounds. */
 UCLASS(Blueprintable)
-
-class MAXNAVIGATION_API AMaxNavigationVolume : public AVolume
+class MAXNAVIGATION_API AMaxNavigationVolume : public ANavMeshBoundsVolume
 {
 	GENERATED_BODY()
 

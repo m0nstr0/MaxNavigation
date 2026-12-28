@@ -4,7 +4,7 @@
 #include "MaxNavEditorTools.generated.h"
 
 class UMaxNavPointBase;
-class AMaxNavWorldSettings;
+class UMaxNavigationSourceData;
 
 /** Shared undoable operations for the Max Navigation mode and editor automation. */
 UCLASS()
@@ -14,6 +14,13 @@ class UMaxNavEditorTools final : public UBlueprintFunctionLibrary
 	GENERATED_BODY()
 
 public:
+	/** Read-only preflight. Does not change any world or project settings. */
+	static FText Review();
+
+	/** Save authored properties, identities and links without modifying the map. */
+	UFUNCTION(BlueprintCallable, Category = "Max|Navigation")
+	static FString ExportGraph();
+
 	/** Type for subsequent placement. */
 	static UClass* GetPointClass();
 
@@ -36,7 +43,7 @@ public:
 	static void RegisterMenus();
 
 	/** Return the persistent level currently editable outside PIE. */
-	static AMaxNavWorldSettings* Level();
+	static UMaxNavigationSourceData* Level();
 
 	/** Start editing the current level graph. */
 	UFUNCTION(BlueprintCallable, Category = "Max|Navigation")

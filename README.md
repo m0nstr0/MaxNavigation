@@ -2,24 +2,28 @@
 
 [Русский](README.ru.md) · Unreal Engine 5.9 · Win64
 
-Place this repository in Plugins/MaxNavigation. Enable MaxNavigation in the project. Add MaxNavigation to the game module dependencies for C++. Build the Editor target and restart the editor.
+Put the sources in Plugins/MaxNavigation, enable the plugin, build the Editor target and restart UE. Keep the existing GameMode, World Settings class, pawn, AI controller and project ini. Add MaxNavigation to Build.cs when directly using the C++ API.
 
-## Route selection
+## Prepare a level
 
-To store points, derive your world settings from AMaxNavWorldSettings and select that class before creating a level. Existing Recast maps can keep their world settings. For example, create a UMaxNavPointBase subclass with an editable team or region field. Override RefreshRegion to populate it. Select PointClass in Project Settings → Plugins → Navigation or choose a different compatible class per point in Max Navigation mode. Named targets use WaypointClass.
+1. Open Tools → Max Navigation and shift-click a floor. Pick PointClass in the project settings or choose a class per point. Derive UMaxNavPointBase for game properties. Named targets use WaypointClass.
+2. Inspect red markers and directed links. Preview shows the effect of replacing links. Rebuild all includes manual links. Clear the selection to edit the level policy and transitions. Export graph writes a text snapshot of properties and references to Saved/MaxNavigation.
+3. Use Check setup. Save and reopen the level after adding the first graph. Ordinary maps retain Recast. Disabled systems, explicit overrides and saved providers are respected. Before replacing a saved mesh, make a copy and review agent settings.
+4. For Hybrid and Recast add MaxNavigationVolume, choose the policy, Build Paths and Rebuild surface handoffs. The volume itself supplies the bounds. Higher priority wins, followed by nesting. A partial answer in Hybrid triggers the second provider. Review the permitted directions of each transition.
+5. Use AI MoveTo, FindPathSync and FindPathAsync. Registration happens during world initialization. The game owns locomotion, avoidance and special link traversal. Detour Crowd requires a polygon corridor. Use Dynamic Obstacle and NavArea_Null for blockers. Disable duplicate simple links when a Smart Link controls access.
 
-Place points at the feet, inspect red markers, preview the link rebuild, then apply it. Rebuilding replaces manual links too. Set Mode and Priority at project scope, override them in World Settings or use AMaxNavigationVolume. Higher volume priority wins, then strict nesting. Avoid equal-priority overlaps. Recast and Hybrid need a NavMeshBoundsVolume over walkable collision. In Hybrid a partial path triggers a second search. Rebuild transitions with FMaxNavRoutePlanner::BuildTransitions and edit individual directions in World Settings.
+## Streaming
 
-Use Preview Route and Request Route from UMaxNavLibrary. Inputs are feet in world cm. Request Route accepts complete paths and returns the UE move ID, or zero on rejection. The native UE MoveTo keeps its registered navigation data. Use UMaxNavAsync for exact directed point searches with cancellation. Add Nav Link Proxy and make the smart link relevant for gameplay-controlled traversal. Remove a duplicate simple link when disabling the smart link should close the passage. Complete traversal through the proxy in your game.
+When the first point is added to a streamed level, save the persistent level as well. Its Include Streaming Levels flag reserves the provider before the first fragment is shown. With no point selected, edit Graph Agents and add directed Level Links on the persistent graph by From and To node GUID. Unloaded or duplicate identifiers disable the seam. Reopen after changing the participating agent mask.
 
-Use a Dynamic Obstacle shape or NavModifierComponent and NavArea_Null for a hard block. For runtime mesh changes enable Dynamic or Dynamic Modifiers Only on Recast. Assign UMaxNavFollowingComponent to the AI controller path follower. Choose RVO, Detour Crowd for a valid mesh corridor, Custom with UMaxNavAvoidanceStrategy::Steer, or None. Only one strategy controls a move.
+A pure graph has no Detour polygon corridor. Async graph queries use a snapshot of area bounds, graph edges and enabled link IDs. Test custom smart-link permissions, collision at off-graph endpoints and non-rectangular zones for your game.
 
 ## Checks
 
-Run Max.Navigation.World and Max.Navigation.Hybrid under Automation. Use a level with the supplied world settings. Max.Navigation.ModeDrag requires an editor viewport and -MaxNavEditFixture on a disposable map. Press P to show Navigation. Use max.Nav.ErrorsOnly 1 and max.Nav.Floor in cm to isolate problem nodes.
+Run Max.Navigation in Automation. Press P for Navigation. Use max.Nav.ErrorsOnly 1 and max.Nav.Floor in cm to isolate problem nodes. Run editor fixtures on disposable levels.
 
 ## Diagnostics and API
 
-Select MaxNavigation in Gameplay Debugger and record Visual Logger with -EnableAILogging. Capture -trace=default,MaxNavigation,MaxAI -tracefile=run.utrace. Match world, agent and logical move across channels. For a standalone Insights build, install the plugin and dependencies in a source engine and enable the MaxNavigationInsights module for UnrealInsights before building that program. An installed viewer must load a matching program module to show the custom track.
+Select MaxNavigation in Gameplay Debugger and record Visual Logger with -EnableAILogging. Capture -trace=default,MaxNavigation -tracefile=run.utrace. Match world, agent and logical move across channels. For a standalone Insights build, install the plugin and dependencies in a source engine and enable the MaxNavigationInsights module for UnrealInsights before building that program. An installed viewer must load a matching program module to show the custom track.
 
 Run `doxygen Docs/Doxyfile` in this directory, or `python Docs/render.py` for a dependency-free HTML header reference. Open Docs/html/index.html.

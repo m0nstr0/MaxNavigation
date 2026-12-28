@@ -71,7 +71,7 @@ bool UMaxNavPreviewComponent::UpdatePreview(float)
 		return true;
 	}
 	auto* World = GEditor->GetEditorWorldContext().World();
-	auto* Owner = World ? Cast<AMaxNavWorldSettings>(World->GetWorldSettings()) : nullptr;
+	auto* Owner = UMaxNavigationSourceData::Find(World) ? World->GetWorldSettings() : nullptr;
 	FLevelEditorViewportClient* Active = nullptr;
 	for (auto* Client : GEditor->GetLevelViewportClients())
 	{

@@ -7,6 +7,6 @@ public class MaxNavigation : ModuleRules
         SetupGameplayDebuggerSupport(Target);
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "NavigationSystem", "AIModule", "DeveloperSettings" });
-        PrivateDependencyModuleNames.AddRange(new[] { "TraceLog", "PhysicsCore", "RenderCore", "RHI" });
+        PrivateDependencyModuleNames.AddRange(new[] { "Navmesh", "TraceLog", "PhysicsCore", "RenderCore", "RHI" });
     }
 }

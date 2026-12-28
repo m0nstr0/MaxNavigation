@@ -7,6 +7,8 @@
 #include "EditorModeManager.h"
 #include "LevelEditorViewport.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "MaxNavLevel.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaxNavigationDragTest, "Max.Navigation.ModeDrag", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

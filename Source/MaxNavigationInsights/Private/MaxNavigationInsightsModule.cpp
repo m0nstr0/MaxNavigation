@@ -1,6 +1,6 @@
-#include "MaxTraceTrack.h"
+#include "MaxNavigationTraceTrack.h"
 
-class FMaxNavigationInsightsModule final : public MaxTrace::TModule<false>
+class FMaxNavigationInsightsModule final : public MaxNavigationTrace::FModule
 {
 };
 

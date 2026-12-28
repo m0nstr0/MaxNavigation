@@ -3,6 +3,11 @@
 #include "MaxNavMode.h"
 #include "MaxNavProjectSettings.h"
 #include "MaxNavLevel.h"
+#include "MaxNavigationSystem.h"
+#include "MaxNavigationData.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Engine/Level.h"
 #include "Misc/MessageDialog.h"
 #include "ActorFactories/ActorFactory.h"
 
@@ -24,11 +29,11 @@ TArray<TWeakObjectPtr<UMaxNavPointBase>> Picks;
 TWeakObjectPtr<UClass> ChosenClass;
 
 /** Propagate changes to the active mode only. */
-void RefreshMode()
+void RefreshMode(bool bGraphChanged = true)
 {
 	if (auto* Mode = GLevelEditorModeTools().GetActiveModeTyped<FMaxNavMode>(FMaxNavMode::Id))
 	{
-		Mode->Refresh();
+		Mode->Refresh(bGraphChanged);
 	}
 	GEditor->RedrawLevelEditingViewports();
 }
@@ -55,21 +60,84 @@ void UMaxNavEditorTools::Shutdown()
 void UMaxNavEditorTools::RegisterMenus()
 {
 	auto& Section = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools")->FindOrAddSection("MaxNavigation");
-	const auto CanOpen = FCanExecuteAction::CreateLambda([]() { return Level() != nullptr; });
+	const auto CanOpen = FCanExecuteAction::CreateLambda([]() { return GEditor && !GEditor->PlayWorld; });
 	const FUIAction Action(FExecuteAction::CreateStatic(&UMaxNavEditorTools::OpenMode), CanOpen);
 	Section.AddMenuEntry("MaxNavigation", LOCTEXT("Name", "Max Navigation"), LOCTEXT("Hint", "Edit the level navigation graph"),
 	                     FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.NavMeshBoundsVolume"), Action);
 }
 
-AMaxNavWorldSettings* UMaxNavEditorTools::Level()
+FText UMaxNavEditorTools::Review()
+{
+	const auto* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World)
+	{
+		return LOCTEXT("NoWorld", "No editor world.");
+	}
+	const auto* System = World->GetNavigationSystem();
+	const auto* Graph = Level();
+	FString Text = FString::Printf(TEXT("%s / %s / %d points"), *World->GetName(), *GetNameSafe(System), Graph ? Graph->NavigationPoints.Num() : 0);
+	for (TActorIterator<ANavigationData> It(World); It; ++It)
+	{
+		const auto* Mesh = Cast<ARecastNavMesh>(*It);
+		Text += FString::Printf(TEXT("\n%s / %s / %d tiles"), *It->GetName(), *It->GetConfig().Name.ToString(), Mesh ? Mesh->GetNumActiveTiles() : 0);
+		if (!It->IsA<AMaxNavigationData>() && !It->HasAnyFlags(RF_Transient))
+		{
+			Text += TEXT("\nSaved provider retained. Review the map copy before replacing it and rebuilding paths.");
+		}
+	}
+	if (Graph && !Cast<UMaxNavigationSystem>(System))
+	{
+		Text += TEXT("\nSave and reopen to activate. Explicit overrides and existing providers take precedence.");
+	}
+	return FText::FromString(Text);
+}
+
+FString UMaxNavEditorTools::ExportGraph()
+{
+	const auto* Source = Level();
+	if (!Source)
+	{
+		return {};
+	}
+	FString Export;
+	auto Append = [&](const UObject* Object)
+	{
+		Export += FString::Printf(TEXT("[%s %s]\n"), *Object->GetClass()->GetPathName(), *Object->GetName());
+		for (TFieldIterator<FProperty> It(Object->GetClass()); It; ++It)
+		{
+			if (It->HasAnyPropertyFlags(CPF_Transient | CPF_Deprecated) || It->GetFName() == GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, NavigationPoints))
+			{
+				continue;
+			}
+			FString Value;
+			It->ExportText_InContainer(0, Value, Object, nullptr, const_cast<UObject*>(Object), PPF_None);
+			Export += It->GetName() + TEXT("=") + Value + LINE_TERMINATOR;
+		}
+	};
+	Append(Source);
+	for (const auto& Node : Source->NavigationPoints)
+	{
+		if (Node)
+		{
+			Append(Node);
+		}
+	}
+	const FString Folder = FPaths::ProjectSavedDir() / TEXT("MaxNavigation");
+	IFileManager::Get().MakeDirectory(*Folder, true);
+	const FString Path = Folder / (Source->GetLevel()->GetOutermost()->GetName().Replace(TEXT("/"), TEXT("_")) + TEXT("_") +
+	    FDateTime::UtcNow().ToString(TEXT("%Y%m%d_%H%M%S")) + TEXT(".txt"));
+	return FFileHelper::SaveStringToFile(Export, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ? Path : FString();
+}
+
+UMaxNavigationSourceData* UMaxNavEditorTools::Level()
 {
 	auto* World = GEditor && !GEditor->PlayWorld ? GEditor->GetEditorWorldContext().World() : nullptr;
-	return World && World->GetCurrentLevel() == World->PersistentLevel ? Cast<AMaxNavWorldSettings>(World->GetWorldSettings()) : nullptr;
+	return World ? UMaxNavigationSourceData::FindOnLevel(World->GetCurrentLevel()) : nullptr;
 }
 
 void UMaxNavEditorTools::OpenMode()
 {
-	if (Level())
+	if (GEditor && !GEditor->PlayWorld)
 	{
 		GLevelEditorModeTools().ActivateMode(FMaxNavMode::Id);
 	}
@@ -114,18 +182,28 @@ void UMaxNavEditorTools::SelectPoints(const TArray<UMaxNavPointBase*>& Points)
 	{
 		Picks.AddUnique(Point);
 	}
-	RefreshMode();
+	RefreshMode(false);
 }
 
 UMaxNavPointBase* UMaxNavEditorTools::AddPoint(FVector Location)
 {
-	auto* Settings = Level();
-	if (!Settings || Location.ContainsNaN())
+	auto* World = GEditor && !GEditor->PlayWorld ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World || !World->GetCurrentLevel() || Location.ContainsNaN())
 	{
 		return nullptr;
 	}
 	const FScopedTransaction Undo(LOCTEXT("Create", "Add navigation point"));
-
+	auto* Settings = UMaxNavigationSourceData::Edit(*World->GetCurrentLevel());
+	if (World->GetCurrentLevel() != World->PersistentLevel)
+	{
+		// The world must choose its navigation system before any streamed level is made visible.
+		auto* Main = UMaxNavigationSourceData::Edit(*World->PersistentLevel);
+		if (!Main->bIncludeStreamingLevels)
+		{
+			Main->Modify();
+			Main->bIncludeStreamingLevels = true;
+		}
+	}
 	TSet<FName> Names;
 	const double Min = FMath::Square(GetDefault<UMaxNavProjectSettings>()->MinPointDistance);
 	for (const UMaxNavPointBase* Existing : Settings->NavigationPoints)
@@ -151,9 +229,14 @@ UMaxNavPointBase* UMaxNavEditorTools::AddPoint(FVector Location)
 	} while (Names.Contains(Point->Address));
 
 	Settings->NavigationPoints.Add(Point);
+	if (Settings->NavigationPoints.Num() == 1 && !Cast<UMaxNavigationSystem>(World->GetNavigationSystem()))
+	{
+		UE_LOG(LogTemp, Display, TEXT("MaxNavigation %s"), *Review().ToString());
+	}
 	MaxNavEditing::UpdateAnchors(*Settings);
 	MaxNavEditing::Rebuild(*Settings, {Point}, false, false);
-	SelectPoints({Point});
+	Picks = {Point};
+	RefreshMode();
 	return Point;
 }
 
@@ -243,7 +326,8 @@ int32 UMaxNavEditorTools::DeletePoints()
 		}
 	}
 	MaxNavEditing::UpdateAnchors(*Settings);
-	SelectPoints({});
+	Picks.Reset();
+	RefreshMode();
 	return Points.Num();
 }
 
@@ -283,6 +367,7 @@ bool UMaxNavEditorTools::AddComparisonBounds()
 	Builder->Z = Size.Z;
 	UActorFactory::CreateBrushForVolumeActor(V, Builder);
 	V->SetActorLocation(Box.GetCenter() + FVector(0, 0, 50));
+	N->NavigationMode = EMaxRouteMode::Hybrid;
 	Nav->OnNavigationBoundsUpdated(V);
 	Nav->Build();
 	for (TActorIterator<ARecastNavMesh> It(W); It; ++It)
@@ -404,7 +489,8 @@ void UMaxNavEditorTools::ChangeClass()
 		}
 	}
 	Settings->RefreshNavigationMetadata();
-	SelectPoints({Next});
+	Picks = {Next};
+	RefreshMode();
 }
 
 #undef LOCTEXT_NAMESPACE

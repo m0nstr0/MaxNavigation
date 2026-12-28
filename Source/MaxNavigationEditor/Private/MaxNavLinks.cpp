@@ -5,6 +5,7 @@
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Misc/App.h"
 
 #define LOCTEXT_NAMESPACE "MaxNavigationLinks"
 
@@ -130,7 +131,7 @@ struct FProbe
 	}
 };
 
-void Inspect(AMaxNavWorldSettings& Settings, TSet<FEdge>& Invalid)
+void Inspect(UMaxNavigationSourceData& Settings, TSet<FEdge>& Invalid)
 {
 	Invalid.Reset();
 	const FProbe Probe{Settings.GetWorld()};
@@ -173,7 +174,7 @@ void Inspect(AMaxNavWorldSettings& Settings, TSet<FEdge>& Invalid)
 	}
 }
 
-int32 Rebuild(AMaxNavWorldSettings& Settings, const TArray<FPoint*>& Selection, bool bAll, bool bPreview)
+int32 Rebuild(UMaxNavigationSourceData& Settings, const TArray<FPoint*>& Selection, bool bAll, bool bPreview)
 {
 	const auto& Points = Settings.NavigationPoints;
 	const FProbe Probe{Settings.GetWorld()};

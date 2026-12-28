@@ -1,6 +1,9 @@
 #pragma once
 
-#ifndef MAXNAVIGATION_API
+// UBT defines MAXNAVIGATION_API using platform visibility macros. Standalone C++ tests have no UE headers.
+#ifdef MAXNAVIGATION_API
+#include "HAL/Platform.h"
+#else
 #define MAXNAVIGATION_API
 #endif
 

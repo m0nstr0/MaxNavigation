@@ -8,14 +8,26 @@
 #include "NavAreas/NavArea_Null.h"
 #include "NavAreas/NavArea_Obstacle.h"
 
-TStatId UMaxNavObstacleSubsystem::GetStatId() const
+#include "MaxNavigationData.h"
+#include "NavigationOctree.h"
+#include "NavigationSystem.h"
+
+FMaxNavAreas* FMaxNavAreas::Get(UWorld* World, int32 AgentIndex)
 {
-	RETURN_QUICK_DECLARE_CYCLE_STAT(UMaxNavObstacleSubsystem, STATGROUP_Tickables);
+	auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!Nav)
+	{
+		return nullptr;
+	}
+	auto* Owner = Cast<AMaxNavigationData>(Nav->GetSupportedAgents().IsValidIndex(AgentIndex)
+	                                           ? Nav->GetNavDataForProps(Nav->GetSupportedAgents()[AgentIndex])
+	                                           : Nav->GetDefaultNavDataInstance(FNavigationSystem::DontCreate));
+	return Owner ? &Owner->Areas : nullptr;
 }
 
-void UMaxNavObstacleSubsystem::Block(AActor* Owner, FVector Center, float Radius)
+void FMaxNavAreas::Block(AActor* Owner, FVector Center, float Radius)
 {
-	if (!IsValid(Owner) || Owner->GetWorld() != GetWorld() || !FMath::IsFinite(Radius) || Radius <= 0 || Center.ContainsNaN())
+	if (!IsValid(Owner) || (!Data.IsValid() || Owner->GetWorld() != Data->GetWorld()) || !FMath::IsFinite(Radius) || Radius <= 0 || Center.ContainsNaN())
 	{
 		return;
 	}
@@ -32,7 +44,7 @@ void UMaxNavObstacleSubsystem::Block(AActor* Owner, FVector Center, float Radius
 	RegisterShape(Shape);
 }
 
-void UMaxNavObstacleSubsystem::Release(AActor* Owner)
+void FMaxNavAreas::Release(AActor* Owner)
 {
 	for (int32 I = Created.Num() - 1; I >= 0; --I)
 	{
@@ -44,202 +56,143 @@ void UMaxNavObstacleSubsystem::Release(AActor* Owner)
 				Shape->DestroyComponent();
 			}
 			Created.RemoveAtSwap(I);
-			++Serial;
+			Immediate.Remove(Shape);
 		}
+	}
+	if (auto* Nav = Data.Get())
+	{
+		Nav->RefreshGraph();
 	}
 }
 
-void UMaxNavObstacleSubsystem::Observe(AActor* Actor)
+void FMaxNavAreas::RegisterShape(UShapeComponent* Shape)
 {
-	if (IsValid(Actor))
+	Immediate.AddUnique(Shape);
+	if (auto* Nav = Data.Get())
 	{
-		TInlineComponentArray<UNavModifierComponent*> Sources(Actor);
-		for (auto* Source : Sources)
+		Nav->RefreshGraph();
+	}
+}
+
+void FMaxNavAreas::Refresh(AMaxNavigationData& Owner)
+{
+	Data = &Owner;
+	FMaxAreaMask Next;
+	Next.Radius = Owner.GetConfig().AgentRadius;
+	Next.Lift = GetDefault<UMaxNavProjectSettings>()->ProbeHeight;
+	auto Add = [&](const FBox& Bounds, UClass* Type, double Radius = 0.)
+	{
+		if (!Bounds.IsValid || !Type || !Type->IsChildOf(UNavArea::StaticClass()))
 		{
-			if (Source && !Modifiers.ContainsByPredicate([Source](const FModifier& M)
-			                                             { return M.Source.Get() == Source; }))
+			return;
+		}
+		auto* Area = Type->GetDefaultObject<UNavArea>();
+		const bool bHard = Type->IsChildOf(UNavArea_Null::StaticClass());
+		if (bHard || Area->DefaultCost > 1.f || Area->GetFixedAreaEnteringCost() > 0.f)
+		{
+			Next.Regions.Add({Bounds, Radius * Radius, FMath::Max(0.f, Area->DefaultCost - 1.f),
+			                  FMath::Max(0.f, Area->GetFixedAreaEnteringCost()), bHard});
+		}
+	};
+	// Same-frame exclusions precede the deferred octree update. Avoid counting an obstacle twice.
+	Immediate.RemoveAllSwap([](const auto& Weak)
+	                        { return !Weak.IsValid() || !Weak->IsRegistered(); });
+	for (const auto& Weak : Immediate)
+	{
+		const auto* Shape = Weak.Get();
+		if (Shape->CanEverAffectNavigation() && Shape->bDynamicObstacle)
+		{
+			const auto* Sphere = Cast<USphereComponent>(Shape);
+			Add(Shape->Bounds.GetBox(), Shape->GetDesiredAreaClass().Get(), Sphere ? Sphere->GetScaledSphereRadius() : 0.);
+		}
+	}
+	if (auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Owner.GetWorld()))
+	{
+		FNavigationOctreeFilter Filter;
+		Filter.bIncludeAreas = true;
+		TArray<FNavigationOctreeElement> Elements;
+		FBox Bounds(ForceInit);
+		if (const auto* Graph = UMaxNavigationSourceData::Find(Owner.GetWorld()))
+		{
+			if (Graph->bIncludeStreamingLevels)
 			{
-				Modifiers.Add({Source, Source->GetNavigationBounds(), Source->AreaClass.Get()});
-				++Serial;
+				// One Octree can contain modifiers from several independently loaded levels.
+				Bounds = FBox(FVector(-HALF_WORLD_MAX), FVector(HALF_WORLD_MAX));
+			}
+			for (const auto& P : Graph->NavigationPoints)
+			{
+				if (P)
+				{
+					Bounds += P->Location;
+				}
 			}
 		}
-		TInlineComponentArray<UShapeComponent*> Shapes(Actor);
-		for (auto* Shape : Shapes)
+		if (Bounds.IsValid && Nav->GetNavOctree())
 		{
-			RegisterShape(Shape);
+			Nav->FindElementsInNavOctree(Bounds.ExpandBy(1500.), Filter, Elements);
 		}
+		for (const auto& Element : Elements)
+		{
+			const auto* Shape = Cast<UShapeComponent>(Element.GetSourceElement()->GetWeakUObject().Get());
+			if (Shape && (!Shape->IsRegistered() || Immediate.ContainsByPredicate([Shape](const auto& W)
+			                                                                      { return W.Get() == Shape; })))
+			{
+				continue;
+			}
+			const auto Modifiers = Element.GetModifierForAgent(&Owner.GetConfig());
+			for (const auto& Modifier : Modifiers.GetAreas())
+			{
+				Add(Modifier.GetBounds(), Modifier.GetAreaClass().Get());
+			}
+		}
+	}
+	if (Next.Regions != Mask.Regions)
+	{
+		++Serial;
+	}
+	Mask = MoveTemp(Next);
+}
+
+void FMaxNavAreas::ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const
+{
+	for (const auto& Area : Mask.Regions)
+	{
+		Visitor(Area.Bounds, Area.bHard);
 	}
 }
 
-void UMaxNavObstacleSubsystem::OnWorldBeginPlay(UWorld& World)
+bool FMaxNavAreas::Test(FVector A, FVector B, bool bLeaving, double* Penalty) const
 {
-	Super::OnWorldBeginPlay(World);
-	for (TActorIterator<AActor> It(&World); It; ++It)
-	{
-		Observe(*It);
-	}
-	SpawnHandle = World.AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateUObject(this, &UMaxNavObstacleSubsystem::Observe));
+	return Mask.Test(A, B, bLeaving, Penalty);
 }
 
-void UMaxNavObstacleSubsystem::Deinitialize()
+bool FMaxAreaMask::Test(FVector A, FVector B, bool bLeaving, double* Penalty) const
 {
-	if (auto* World = GetWorld())
+	A.Z += Lift;
+	B.Z += Lift;
+	for (const auto& Area : Regions)
 	{
-		World->RemoveOnActorSpawnedHandler(SpawnHandle);
-	}
-	Entries.Reset();
-	Modifiers.Reset();
-	Created.Reset();
-	Super::Deinitialize();
-}
-
-void UMaxNavObstacleSubsystem::RegisterShape(UShapeComponent* Shape)
-{
-	if (!IsValid(Shape) || !Shape->bDynamicObstacle || !Shape->CanEverAffectNavigation() ||
-	    Entries.ContainsByPredicate([Shape](const FEntry& Entry)
-	                                { return Entry.Shape.Get() == Shape; }))
-	{
-		return;
-	}
-	const auto Area = Shape->GetDesiredAreaClass();
-	Entries.Add(FEntry{Shape, Shape->Bounds.GetBox(), Area && Area->IsChildOf(UNavArea_Null::StaticClass())});
-	++Serial;
-}
-
-void UMaxNavObstacleSubsystem::Tick(float DeltaTime)
-{
-	const double Now = GetWorld()->GetTimeSeconds();
-	if (Now < NextPoll)
-	{
-		return;
-	}
-	NextPoll = Now + 0.1;
-	for (int32 I = Modifiers.Num() - 1; I >= 0; --I)
-	{
-		auto& Item = Modifiers[I];
-		auto* Component = Item.Source.Get();
-		if (!Component)
-		{
-			Modifiers.RemoveAtSwap(I);
-			++Serial;
-			continue;
-		}
-		const auto Bounds = Component->IsRegistered() && Component->IsNavigationRelevant() ? Component->GetNavigationBounds() : FBox(ForceInit);
-		if (Bounds != Item.Bounds || Item.Area.Get() != Component->AreaClass.Get())
-		{
-			Item.Area = Component->AreaClass.Get();
-			Item.Bounds = Bounds;
-			++Serial;
-		}
-	}
-	for (int32 I = Entries.Num() - 1; I >= 0; --I)
-	{
-		auto& Entry = Entries[I];
-		auto* Shape = Entry.Shape.Get();
-		if (!Shape)
-		{
-			Entries.RemoveAtSwap(I);
-			++Serial;
-			continue;
-		}
-		const FBox Box = Shape->IsRegistered() && Shape->bDynamicObstacle && Shape->CanEverAffectNavigation() ? Shape->Bounds.GetBox() : FBox(ForceInit);
-		const auto Area = Shape->GetDesiredAreaClass();
-		const bool Hard = Area && Area->IsChildOf(UNavArea_Null::StaticClass());
-		if (Box.IsValid != Entry.Bounds.IsValid || !Box.Min.Equals(Entry.Bounds.Min, 1.) || !Box.Max.Equals(Entry.Bounds.Max, 1.) || Hard != Entry.bHard)
-		{
-			Entry.Bounds = Box;
-			Entry.bHard = Hard;
-			++Serial;
-		}
-	}
-}
-
-void UMaxNavObstacleSubsystem::ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const
-{
-	for (const auto& Entry : Entries)
-	{
-		if (Entry.Shape.IsValid() && Entry.Bounds.IsValid)
-		{
-			Visitor(Entry.Bounds, Entry.bHard);
-		}
-	}
-	for (const auto& Modifier : Modifiers)
-	{
-		if (Modifier.Source.IsValid() && Modifier.Bounds.IsValid && Modifier.Area.IsValid())
-		{
-			Visitor(Modifier.Bounds, Modifier.Area->IsChildOf(UNavArea_Null::StaticClass()));
-		}
-	}
-}
-
-bool UMaxNavObstacleSubsystem::Test(FVector A, FVector B, bool bLeaving, double* Penalty) const
-{
-	const auto* Settings = GetDefault<UMaxNavProjectSettings>();
-	const FVector Lift(0., 0., Settings->ProbeHeight);
-	A += Lift;
-	B += Lift;
-	const float Radius = Settings->CapsuleRadius;
-	for (const auto& Item : Modifiers)
-	{
-		const auto* Area = Item.Area.Get();
-		if (!Area || !Item.Source.IsValid() || !Item.Bounds.IsValid)
+		const bool Sphere = Area.RadiusSquared > 0.;
+		const FVector Origin = Area.Bounds.GetCenter();
+		const FBox Box = Area.Bounds.ExpandBy(FVector(Radius, Radius, 0.));
+		const bool Inside = Sphere ? FVector::DistSquared(A, Origin) < Area.RadiusSquared : Box.IsInsideOrOn(A);
+		const bool EndsInside = Sphere ? FVector::DistSquared(B, Origin) < Area.RadiusSquared : Box.IsInsideOrOn(B);
+		if (!Inside && !EndsInside && !(Sphere ? FMath::PointDistToSegmentSquared(Origin, A, B) < Area.RadiusSquared : FMath::LineBoxIntersection(Box, A, B, B - A)))
 		{
 			continue;
 		}
-		const FBox Region = Item.Bounds.ExpandBy(FVector(Radius, Radius, 0.));
-		if (!Region.IsInsideOrOn(A) && !Region.IsInsideOrOn(B) && !FMath::LineBoxIntersection(Region, A, B, B - A))
+		if (Area.bHard)
 		{
-			continue;
-		}
-		if (Area->IsChildOf(UNavArea_Null::StaticClass()))
-		{
-			if (bLeaving && Region.IsInsideOrOn(A) && !Region.IsInsideOrOn(B) && FVector::DotProduct(A - Region.GetCenter(), B - A) >= 0.)
+			if (bLeaving && Inside && !EndsInside && FVector::DotProduct(A - Origin, B - A) >= 0.)
 			{
 				continue;
 			}
 			return true;
 		}
-		if (Penalty && Area->IsChildOf(UNavArea_Obstacle::StaticClass()))
+		if (Penalty)
 		{
-			const auto* RegionClass = Area->GetDefaultObject<UNavArea>();
-			*Penalty += FVector::Distance(A, B) * FMath::Max(0.f, RegionClass->DefaultCost - 1.f);
+			*Penalty += FVector::Distance(A, B) * Area.Cost + Area.Entry;
 		}
-	}
-	for (const auto& Entry : Entries)
-	{
-		auto* Shape = Entry.Shape.Get();
-		if (!Shape || !Shape->IsRegistered() || !Shape->CanEverAffectNavigation() || !Shape->bDynamicObstacle)
-		{
-			continue;
-		}
-		const FBox Box = Shape->Bounds.GetBox().ExpandBy(FVector(Radius, Radius, 0.));
-		const FVector Origin = Shape->GetComponentLocation();
-		const auto* Sphere = Cast<USphereComponent>(Shape);
-		const double R2 = Sphere ? FMath::Square(double(Sphere->GetScaledSphereRadius())) : 0.;
-		const bool Intersects = Sphere ? FMath::PointDistToSegmentSquared(Origin, A, B) < R2 : Box.IsInsideOrOn(A) || Box.IsInsideOrOn(B) || FMath::LineBoxIntersection(Box, A, B, B - A);
-		if (!Intersects)
-		{
-			continue;
-		}
-		if (!Entry.bHard)
-		{
-			if (Penalty)
-			{
-				const auto Type = Shape->GetDesiredAreaClass();
-				if (Type && Type->IsChildOf(UNavArea::StaticClass()))
-				{
-					auto* RegionClass = Type->GetDefaultObject<UNavArea>();
-					*Penalty += FVector::Distance(A, B) * FMath::Max(0.f, RegionClass->DefaultCost - 1.f) + FMath::Max(0.f, RegionClass->GetFixedAreaEnteringCost());
-				}
-			}
-			continue;
-		}
-		if (bLeaving && FVector::DotProduct(A - Origin, B - A) >= 0. &&
-		    (Sphere ? FVector::DistSquared(A, Origin) < R2 && FVector::DistSquared(B, Origin) >= R2 : Box.IsInsideOrOn(A) && !Box.IsInsideOrOn(B)))
-		{
-			continue;
-		}
-		return true;
 	}
 	return false;
 }

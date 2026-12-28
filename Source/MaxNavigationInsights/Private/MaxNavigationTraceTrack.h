@@ -13,7 +13,7 @@
 #include "TraceServices/Model/AnalysisSession.h"
 #include "TraceServices/ModuleService.h"
 
-namespace MaxTrace
+namespace MaxNavigationTrace
 {
 namespace Timing = UE::Insights::Timing;
 
@@ -33,7 +33,6 @@ struct FStore final : TraceServices::IProvider
 	TMap<uint64, uint32> Rows;
 };
 
-template <bool IsAI>
 class TReader final : public UE::Trace::IAnalyzer
 {
 public:
@@ -43,7 +42,7 @@ public:
 
 	virtual void OnAnalysisBegin(const FOnAnalysisContext& Context) override
 	{
-		Context.InterfaceBuilder.RouteEvent(1, IsAI ? "MaxAI" : "MaxNavigation", IsAI ? "Decision" : "Route");
+		Context.InterfaceBuilder.RouteEvent(1, "MaxNavigation", "Route");
 	}
 
 	virtual bool OnEvent(uint16 Id, EStyle Style, const FOnEventContext& Context) override
@@ -55,14 +54,6 @@ public:
 		FEntry Entry;
 		Entry.Start = Context.EventTime.AsSeconds(Data.GetValue<uint64>("Cycle"));
 		Entry.Label = FString::Printf(TEXT("W%u Agent %u Move %u  "), World, Agent, Move);
-		if constexpr (IsAI)
-		{
-			FString Reason;
-			Data.GetString("Reason", Reason);
-			Entry.Label += FString::Printf(TEXT("%s  game %.3fs"), *Reason, Data.GetValue<double>("GameSeconds"));
-			Entry.End = Entry.Start;
-		}
-		else
 		{
 			Entry.End = Context.EventTime.AsSeconds(Data.GetValue<uint64>("EndCycle"));
 			Entry.Label += FString::Printf(TEXT("#%u %s %s (%u)"), Data.GetValue<uint32>("Attempt"),
@@ -144,12 +135,11 @@ private:
 };
 
 /** Independent module instances share a display contract, never gameplay objects. */
-template <bool IsAI>
-class TModule : public IModuleInterface, public TraceServices::IModule, public Timing::ITimingViewExtender
+class FModule : public IModuleInterface, public TraceServices::IModule, public Timing::ITimingViewExtender
 {
 	const TCHAR* Title() const
 	{
-		return IsAI ? TEXT("MaxAI") : TEXT("MaxNavigation");
+		return TEXT("MaxNavigation");
 	}
 
 	virtual void StartupModule() override
@@ -182,7 +172,7 @@ class TModule : public IModuleInterface, public TraceServices::IModule, public T
 	{
 		auto Store = MakeShared<FStore>();
 		Session.AddProvider(FName(Title()), Store);
-		Session.AddAnalyzer(new TReader<IsAI>(Session, *Store));
+		Session.AddAnalyzer(new TReader(Session, *Store));
 	}
 
 	virtual void OnBeginSession(Timing::ITimingViewSession& Session) override
@@ -217,4 +207,4 @@ class TModule : public IModuleInterface, public TraceServices::IModule, public T
 
 	TMap<Timing::ITimingViewSession*, TSharedPtr<FTrack>> Tracks;
 };
-} // namespace MaxTrace
+} // namespace MaxNavigationTrace

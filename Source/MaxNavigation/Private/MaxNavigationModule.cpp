@@ -1,3 +1,4 @@
+#include "MaxNavigationSystem.h"
 #include "Modules/ModuleManager.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
@@ -32,7 +33,7 @@ public:
 			AddTextLine(FString::Printf(TEXT("%s  move %u  segment %d  status %d"), *Pawn->GetName(), uint32(Follow->GetCurrentRequestId()), Follow->GetCurrentPathIndex(), int32(Follow->GetStatus())));
 		}
 		const auto Policy = FMaxNavRoutePlanner::Resolve(*Pawn->GetWorld(), Pawn->GetNavAgentLocation());
-		const auto* Areas = Pawn->GetWorld()->GetSubsystem<UMaxNavObstacleSubsystem>();
+		const auto* Areas = FMaxNavAreas::Get(Pawn->GetWorld());
 		AddTextLine(FString::Printf(TEXT("%s / %s  volume %s  revision %u"), *UEnum::GetValueAsString(Policy.Mode), *UEnum::GetValueAsString(Policy.Priority), *GetNameSafe(Policy.Region), Areas ? Areas->Revision() : 0));
 		if (Follow && Follow->GetPath().IsValid())
 		{
@@ -103,7 +104,7 @@ void DrawNavigation(UCanvas* Canvas, APlayerController* PC)
 void MaxNavDisplay::Visit(UWorld& Context, FVector Eye, FLine Line)
 {
 	auto* World = &Context;
-	const auto* WS = Cast<AMaxNavWorldSettings>(World->GetWorldSettings());
+	const auto* WS = UMaxNavigationSourceData::Find(World);
 	if (!WS)
 	{
 		return;
@@ -111,7 +112,7 @@ void MaxNavDisplay::Visit(UWorld& Context, FVector Eye, FLine Line)
 	const auto* Config = GetDefault<UMaxNavProjectSettings>();
 	const FVector Lift(0, 0, 12);
 	const float Floor = NavFloor.GetValueOnGameThread();
-	const auto* Areas = World->GetSubsystem<UMaxNavObstacleSubsystem>();
+	const auto* Areas = FMaxNavAreas::Get(World);
 	auto Box = [&](const FBox& Bounds, FLinearColor Color)
 	{
 		if (!Bounds.IsValid || (Config->DrawDistance > 0 && Bounds.ComputeSquaredDistanceToPoint(Eye) > FMath::Square(Config->DrawDistance)) ||
@@ -217,11 +218,13 @@ public:
 		IGameplayDebugger::Get().RegisterCategory(TEXT("MaxNavigation"), IGameplayDebugger::FOnGetCategory::CreateStatic(&FMaxNavigationCategory::Make));
 		IGameplayDebugger::Get().NotifyCategoriesChanged();
 #endif
+		Hook = FWorldDelegates::OnPreWorldInitialization.AddStatic(&UMaxNavigationSystem::Prepare);
 		Drawing = UDebugDrawService::Register(TEXT("Navigation"), FDebugDrawDelegate::CreateStatic(&DrawNavigation));
 	}
 
 	virtual void ShutdownModule() override
 	{
+		FWorldDelegates::OnPreWorldInitialization.Remove(Hook);
 		UDebugDrawService::Unregister(Drawing);
 #if WITH_GAMEPLAY_DEBUGGER
 		if (IGameplayDebugger::IsAvailable())
@@ -233,6 +236,7 @@ public:
 	}
 
 private:
+	FDelegateHandle Hook;
 	FDelegateHandle Drawing;
 };
 IMPLEMENT_MODULE(FMaxNavigationPluginModule, MaxNavigation)

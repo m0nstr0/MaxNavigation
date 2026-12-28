@@ -45,7 +45,7 @@ bool FMaxNavRegionsTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	auto* Level = Cast<AMaxNavWorldSettings>(World->GetWorldSettings());
+	auto* Level = UMaxNavigationSourceData::Edit(*World->PersistentLevel);
 	if (!TestNotNull(TEXT("World settings"), Level))
 	{
 		World->DestroyWorld(false);
@@ -93,9 +93,11 @@ bool FMaxNavRegionsTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("One-way transition"), Route().bComplete);
 	Transition.bLeaveMesh = true;
 	TestTrue(TEXT("Reopened in reverse"), Route().bComplete);
-	auto* Areas = World->GetSubsystem<UMaxNavObstacleSubsystem>();
-	Areas->Block(Seam, Node->Location + FVector(0, 0, 50), 70.f);
-	TestFalse(TEXT("Hard boundary blocks all providers"), Route().bComplete);
+	FMaxAreaMask Mask;
+	const FVector Center = Node->Location + FVector(0, 0, 50);
+	Mask.Regions.Add({FBox::BuildAABB(Center, FVector(70)), 4900., 0.f, 0.f, true});
+	auto Blocked = [&](FVector A, FVector B, bool Leave){ return Mask.Test(A, B, Leave); };
+	TestFalse(TEXT("Hard boundary blocks all providers"), FMaxNavRoutePlanner::FindWithProviders(*World, Q, Graph, Mesh, Blocked).bComplete);
 	World->DestroyWorld(false);
 	return true;
 }

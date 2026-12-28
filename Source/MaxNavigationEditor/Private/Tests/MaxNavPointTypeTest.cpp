@@ -5,9 +5,12 @@
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "UObject/Package.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaxPointTypeTest, "Max.Navigation.PointBlueprint", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

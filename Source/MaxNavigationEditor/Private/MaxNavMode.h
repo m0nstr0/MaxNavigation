@@ -26,7 +26,7 @@ public:
 	}
 
 	/** Refresh selection and draw diagnostics after a graph operation. */
-	void Refresh();
+	void Refresh(bool bGraphChanged = true);
 
 	/** Construct mode controls, legend and the point inspector. */
 	TSharedRef<SWidget> Panel();
@@ -101,6 +101,7 @@ public:
 	}
 
 private:
+	int32 EdgeCount = 0;
 	/** Complete both legacy and new UE gizmo transactions through a single release path. */
 	bool FinishMove();
 

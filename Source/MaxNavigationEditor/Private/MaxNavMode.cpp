@@ -1,4 +1,6 @@
 #include "MaxNavMode.h"
+#include "MaxNavigationData.h"
+#include "EngineUtils.h"
 
 #include "MaxNavEditorTools.h"
 #include "MaxNavProjectSettings.h"
@@ -115,40 +117,49 @@ void FMaxNavMode::Exit()
 	FEdMode::Exit();
 }
 
-void FMaxNavMode::Refresh()
+void FMaxNavMode::Refresh(bool bGraphChanged)
 {
-	Broken.Reset();
-	Invalid.Reset();
 	const auto Selected = UMaxNavEditorTools::Selection();
+	Status = LOCTEXT("EmptyLevel", "Shift-click a floor to create the first point.");
 	if (auto* Settings = UMaxNavEditorTools::Level())
 	{
-		MaxNavEditing::Inspect(*Settings, Invalid);
-		for (const auto& Edge : Invalid)
+		// Selection changes only affect highlighting and Details. Reuse the last clearance inspection.
+		if (bGraphChanged)
 		{
-			Broken.Add(Edge.Key);
-		}
-		int32 Edges = 0;
-		TMap<FName, UMaxNavPointBase*> Names;
-		for (UMaxNavPointBase* Point : Settings->NavigationPoints)
-		{
-			if (Point->Links.IsEmpty() || Point->Address.IsNone())
+			Broken.Reset();
+			Invalid.Reset();
+			for (TActorIterator<AMaxNavigationData> It(Settings->GetWorld()); It; ++It)
 			{
-				Broken.Add(Point);
+				It->RefreshGraph(true);
 			}
-			if (auto* Other = Names.FindRef(Point->Address))
+			MaxNavEditing::Inspect(*Settings, Invalid);
+			for (const auto& Edge : Invalid)
 			{
-				Broken.Add(Other);
-				Broken.Add(Point);
+				Broken.Add(Edge.Key);
 			}
-			Names.Add(Point->Address, Point);
-			Edges += Point->Links.Num();
+			EdgeCount = 0;
+			TMap<FName, UMaxNavPointBase*> Names;
+			for (UMaxNavPointBase* Point : Settings->NavigationPoints)
+			{
+				if (Point->Links.IsEmpty() || Point->Address.IsNone())
+				{
+					Broken.Add(Point);
+				}
+				if (auto* Other = Names.FindRef(Point->Address))
+				{
+					Broken.Add(Other);
+					Broken.Add(Point);
+				}
+				Names.Add(Point->Address, Point);
+				EdgeCount += Point->Links.Num();
+			}
 		}
 		Status = FText::Format(LOCTEXT("Stats", "{0} points    {1} links    {2} to check\n{3} selected    {4} outgoing"), Settings->NavigationPoints.Num(),
-		                       Edges, Broken.Num(), Selected.Num(), Selected.IsEmpty() ? 0 : Selected.Last()->Links.Num());
+		                       EdgeCount, Broken.Num(), Selected.Num(), Selected.IsEmpty() ? 0 : Selected.Last()->Links.Num());
 	}
 	if (Details)
 	{
-		Details->SetObject(Selected.IsEmpty() ? nullptr : Selected.Last(), true);
+		Details->SetObject(Selected.IsEmpty() ? static_cast<UObject*>(UMaxNavEditorTools::Level()) : Selected.Last(), true);
 	}
 	GEditor->RedrawLevelEditingViewports();
 }
@@ -165,8 +176,14 @@ void FMaxNavMode::Edited(const FPropertyChangedEvent& Event)
 {
 	const auto Selection = UMaxNavEditorTools::Selection();
 	auto* Settings = UMaxNavEditorTools::Level();
-	if (!Settings || Selection.IsEmpty() || Event.ChangeType & EPropertyChangeType::Interactive)
+	if (!Settings || Event.ChangeType & EPropertyChangeType::Interactive)
 	{
+		return;
+	}
+	if (Selection.IsEmpty())
+	{
+		// The details panel edits the map policy when no point is selected.
+		Refresh();
 		return;
 	}
 	auto* Point = Selection.Last();
@@ -199,11 +216,11 @@ void FMaxNavMode::Edited(const FPropertyChangedEvent& Event)
 bool FMaxNavMode::HandleClick(FEditorViewportClient* Client, HHitProxy* Proxy, const FViewportClick& Click)
 {
 	auto* Settings = UMaxNavEditorTools::Level();
-	if (!Settings || Click.GetKey() != EKeys::LeftMouseButton || Click.IsAltDown())
+	if (!Client || !Client->GetWorld() || Click.GetKey() != EKeys::LeftMouseButton || Click.IsAltDown())
 	{
 		return false;
 	}
-	if (Proxy && Proxy->IsA(HMaxNavMarker::StaticGetType()))
+	if (Settings && Proxy && Proxy->IsA(HMaxNavMarker::StaticGetType()))
 	{
 		auto* Point = static_cast<HMaxNavMarker*>(Proxy)->Point.Get();
 		if (Point && Settings->NavigationPoints.Contains(Point))
@@ -222,7 +239,7 @@ bool FMaxNavMode::HandleClick(FEditorViewportClient* Client, HHitProxy* Proxy, c
 	{
 		FHitResult Hit;
 		const FVector Start = Click.GetOrigin();
-		if (Settings->GetWorld()->LineTraceSingleByObjectType(Hit, Start, Start + Click.GetDirection() * HALF_WORLD_MAX,
+		if (Client->GetWorld()->LineTraceSingleByObjectType(Hit, Start, Start + Click.GetDirection() * HALF_WORLD_MAX,
 		                                                      FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionQueryParams(SCENE_QUERY_STAT(MaxNavigationPlacement), false)) &&
 		    !Hit.bStartPenetrating && Hit.ImpactNormal.Z >= GetDefault<UMaxNavProjectSettings>()->FloorNormalZ)
 		{

@@ -4,7 +4,7 @@
 #include "Modules/ModuleManager.h"
 #include "ToolMenus.h"
 
-/** Installs authoring tools for projects using AMaxNavWorldSettings. */
+/** Installs authoring tools for projects using UMaxNavigationSourceData. */
 class FMaxNavigationEditorModule final : public IModuleInterface
 {
 	FTSTicker::FDelegateHandle PreviewTick;

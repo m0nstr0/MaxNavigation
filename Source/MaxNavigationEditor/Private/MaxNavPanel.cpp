@@ -72,6 +72,10 @@ TSharedRef<SWidget> FMaxNavMode::Panel()
 		const FScopedTransaction Undo(LOCTEXT("PortalEdit", "Update surface handoffs"));
 		auto* WorldSettings = UMaxNavEditorTools::Level();
 		const int32 Count = WorldSettings ? FMaxNavRoutePlanner::BuildTransitions(*WorldSettings) : INDEX_NONE;
+		if (Count >= 0)
+		{
+			Refresh();
+		}
 		Status = Count < 0 ? LOCTEXT("NoMesh", "Build Recast coverage first.")
 		                   : FText::Format(LOCTEXT("PortalCount", "{0} automatic transitions"), Count);
 	};
@@ -82,6 +86,14 @@ TSharedRef<SWidget> FMaxNavMode::Panel()
 		             : LOCTEXT("TargetError", "Choose an anonymous point with a unique name and a compatible waypoint class.");
 	};
 	return SNew(SVerticalBox) +
+	       SVerticalBox::Slot().AutoHeight()
+	           [Row(Button(LOCTEXT("Review", "Check setup"), LOCTEXT("ReviewTip", "Inspect the active system, saved providers and affected level."), [this]()
+	                { Status = UMaxNavEditorTools::Review(); }),
+	                Button(LOCTEXT("ExportGraph", "Export graph"), LOCTEXT("ExportTip", "Write a text snapshot under Saved/MaxNavigation."), [this]()
+	                {
+		                const FString Path = UMaxNavEditorTools::ExportGraph();
+		                Status = Path.IsEmpty() ? LOCTEXT("NoExport", "No graph or export failed.") : FText::FromString(Path);
+	                }))] +
 	       SVerticalBox::Slot().AutoHeight()
 	           [Button(LOCTEXT("BuildPortals", "Rebuild surface handoffs"),
 	                   LOCTEXT("Portals", "Project floor points onto the current Recast mesh and retain manual rules."), BuildTransitions)] +

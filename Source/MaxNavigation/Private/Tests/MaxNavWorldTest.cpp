@@ -1,115 +1,195 @@
-#include "MaxNavAsync.h"
-#include "MaxNavFollowingComponent.h"
-#include "GameFramework/Character.h"
-#include "MaxNavObstacles.h"
-#include "MaxNavQuery.h"
-#include "Engine/World.h"
+#include "MaxNavigationData.h"
+#include "MaxNavigationSystem.h"
+#include "MaxNavLevel.h"
 #include "Misc/AutomationTest.h"
-#include "Navigation/NavLinkProxy.h"
-#include "NavLinkCustomComponent.h"
+#include "Engine/Level.h"
+#include "GameFramework/WorldSettings.h"
+#include "AIController.h"
+#include "Components/BoxComponent.h"
+#include "Components/CapsuleComponent.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Character.h"
+#include "Navigation/PathFollowingComponent.h"
+#include "UObject/Package.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaxNavigationWorldTest, "Max.Navigation.World", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FMaxNavigationWorldTest::RunTest(const FString& Params)
+namespace
 {
-	auto* World = UWorld::CreateWorld(EWorldType::Game, false);
-	if (!TestNotNull(TEXT("Scratch world"), World))
+// This transient world has no game instance or frame loop. Drive the two stock
+// components at a fixed rate and require a successful completion, not just idle.
+bool FollowStockMove(AAIController& Controller, ACharacter& Pawn, const FVector& Goal)
+{
+	auto* Follower = Controller.GetPathFollowingComponent();
+	auto* Movement = Pawn.GetCharacterMovement();
+	bool bArrived = false;
+	const auto Handle = Follower->OnRequestFinished.AddLambda(
+		[&bArrived](FAIRequestID, const FPathFollowingResult& Result) { bArrived = Result.IsSuccess(); });
+	Movement->SetMovementMode(MOVE_Walking);
+	constexpr float Step = 1.f / 60.f;
+	for (int32 Frame = 0; Frame < 240 && Follower->GetStatus() != EPathFollowingStatus::Idle; ++Frame)
 	{
-		return false;
+		Follower->TickComponent(Step, LEVELTICK_All, &Follower->PrimaryComponentTick);
+		Movement->TickComponent(Step, LEVELTICK_All, &Movement->PrimaryComponentTick);
 	}
-	auto* Areas = World->GetSubsystem<UMaxNavObstacleSubsystem>();
-	auto* Requests = World->GetSubsystem<UMaxNavAsync>();
-	auto* Level = Cast<AMaxNavWorldSettings>(World->GetWorldSettings());
-	if (!TestNotNull(TEXT("Obstacle registry"), Areas) || !TestNotNull(TEXT("Search service"), Requests) ||
-	    !TestNotNull(TEXT("Use the sample project's world settings"), Level))
+	Follower->OnRequestFinished.Remove(Handle);
+	const FVector Feet = Movement->GetActorFeetLocation();
+	UE_LOG(LogTemp, Display, TEXT("ENABLE_PROBE arrival=%d feet=%s"), bArrived, *Feet.ToString());
+	return bArrived && FVector::Dist(Feet, Goal) < 60.0;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaxNavIntegrationTest, "Max.Navigation.Enabled", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMaxNavIntegrationTest::RunTest(const FString& Params)
+{
+	for (int32 Case = 0; Case <= 6; ++Case)
 	{
+		const bool bMarked = Case != 0 && Case != 4;
+		const bool bDeferred = Case == 2;
+		const bool bOff = Case == 3;
+		const bool bExpectHook = bMarked && !bOff && Case != 5;
+		UWorld::InitializationValues Options;
+		Options.CreateNavigation(!bDeferred).CreateAISystem(false).AllowAudioPlayback(false).ShouldSimulatePhysics(false);
+		UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, NAME_None, nullptr, true, ERHIFeatureLevel::Num, &Options, true);
+		auto* WS = World->GetWorldSettings();
+		auto* Original = WS->GetNavigationSystemConfig();
+		TestTrue(TEXT("Standard world settings"), WS != nullptr);
+		if (bMarked)
+		{
+			auto* Level = World->PersistentLevel.Get();
+			auto* Graph = UMaxNavigationSourceData::Edit(*Level, UMaxNavigationSourceData::StaticClass());
+			Graph->NavigationMode = EMaxRouteMode::Waypoints;
+			if (Case == 6)
+			{
+				// Only the second profile opts in. The default profile must keep Recast.
+				Graph->GraphAgents.Empty();
+				Graph->GraphAgents.Set(1);
+			}
+			for (FVector Feet : {FVector::ZeroVector, FVector(77, 12, 3), FVector(500, 0, 0)})
+			{
+				auto* P = NewObject<UMaxNavPointBase>(Graph);
+				P->Location = Feet;
+				Graph->NavigationPoints.Add(P);
+			}
+			Graph->NavigationPoints[0]->Links.Add(Graph->NavigationPoints[1]);
+			Graph->NavigationPoints[1]->Links.Add(Graph->NavigationPoints[2]);
+		}
+		if (bOff)
+		{
+			WS->SetNavigationSystemConfigOverride(NewObject<UNullNavSysConfig>(WS));
+		}
+		if (Case == 5)
+		{
+			WS->SetNavigationSystemConfigOverride(DuplicateObject<UNavigationSystemConfig>(Original, WS));
+		}
+		const bool bWasDirty = World->GetPackage()->IsDirty();
+		World->InitWorld(Options);
+		World->UpdateWorldComponents(false, false);
+		if (bDeferred)
+		{
+			FNavigationSystem::AddNavigationSystemToWorld(*World, FNavigationSystemRunMode::GameMode, nullptr, false);
+		}
+		auto* System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+		const bool bChangedDirty = World->GetPackage()->IsDirty() != bWasDirty;
+		TestFalse(TEXT("No change to dirty flag"), bChangedDirty);
+		TestTrue(TEXT("Original class stays standard"), Original && Original->NavigationSystemClass.ResolveClass() == UNavigationSystemV1::StaticClass());
+		TestTrue(TEXT("Expected world provider"), bOff ? !System : (System && System->GetClass() == (bExpectHook ? UMaxNavigationSystem::StaticClass() : UNavigationSystemV1::StaticClass())));
+		ANavigationData* Data = nullptr;
+		bool bSentinel = false;
+		if (System && !System->GetSupportedAgents().IsEmpty())
+		{
+			const auto Agent = System->GetSupportedAgents()[0];
+			TestTrue(TEXT("Correct agent class"), Agent.GetNavDataClass<ANavigationData>() == (bExpectHook && Case != 6 ? AMaxNavigationData::StaticClass() : ARecastNavMesh::StaticClass()));
+			if (bExpectHook && Case != 6)
+			{
+				// Test UE automatic creation with no ARecastNavMesh or bounds present.
+				FNavigationSystem::AddNavigationSystemToWorld(*World, FNavigationSystemRunMode::GameMode);
+				Data = System->GetDefaultNavDataInstance(FNavigationSystem::DontCreate);
+				TestTrue(TEXT("Registered derived Recast provider"), Data && Data->IsA<AMaxNavigationData>());
+				if (Data)
+				{
+					FPathFindingQuery Query(WS, *Data, FVector::ZeroVector, FVector(500, 0, 0));
+					Query.SetAllowPartialPaths(false);
+					const auto Path = System->FindPathSync(Agent, Query);
+					bSentinel = Path.IsSuccessful() && Path.Path && Path.Path->GetPathPoints().Num() == 3 && Path.Path->GetPathPoints()[1].Location == FVector(77, 12, 3);
+					TestTrue(TEXT("Sync dispatch"), bSentinel);
+					TestEqual(TEXT("No active tiles"), CastChecked<ARecastNavMesh>(Data)->GetNumActiveTiles(), 0);
+					FPathFindingQuery Back(WS, *Data, FVector(500, 0, 0), FVector::ZeroVector);
+					TestFalse(TEXT("No reverse path"), System->FindPathSync(Agent, Back).IsSuccessful());
+					auto Done = MakeShared<int32>(0);
+					auto Callback = FNavPathQueryDelegate::CreateLambda([Done](uint32 Id, ENavigationQueryResult::Type Status, FNavPathSharedPtr Answer)
+					                                                    { *Done = IsInGameThread() && Status == ENavigationQueryResult::Success && Answer && Answer->GetPathPoints().Num() == 3 && Answer->GetPathPoints()[1].Location == FVector(77, 12, 3) ? 1 : -1; });
+					System->FindPathAsync(Agent, Query, Callback);
+					for (int32 Step = 0; Step < 100 && !*Done; ++Step)
+					{
+						System->Tick(.016f);
+						FPlatformProcess::Sleep(.002f);
+					}
+					TestEqual(TEXT("Stock async round trip"), *Done, 1);
+					UE_LOG(LogTemp, Display, TEXT("PROBE_GRAPH case=%d tiles=%d async=%d"), Case, CastChecked<ARecastNavMesh>(Data)->GetNumActiveTiles(), *Done);
+					auto& Areas = CastChecked<AMaxNavigationData>(Data)->Areas;
+					const FVector Blocker(290, 6, 52);
+					Areas.Block(WS, Blocker, 45.f);
+					TestFalse(TEXT("Dynamic exclusion changes the directed path"), System->FindPathSync(Agent, Query).IsSuccessful());
+					Areas.Release(WS);
+					TestTrue(TEXT("Released exclusion restores the path"), System->FindPathSync(Agent, Query).IsSuccessful());
+					auto* FloorOwner = World->SpawnActor<AActor>();
+					auto* Floor = NewObject<UBoxComponent>(FloorOwner);
+					FloorOwner->SetRootComponent(Floor);
+					Floor->SetBoxExtent(FVector(1100, 800, 30));
+					Floor->SetCollisionProfileName(TEXT("BlockAll"));
+					Floor->SetWorldLocation(FVector(0, 0, -30));
+					Floor->RegisterComponent();
+					auto* Pawn = World->SpawnActor<ACharacter>();
+					auto* Controller = World->SpawnActor<AAIController>();
+					if (TestNotNull(TEXT("Stock character"), Pawn) && TestNotNull(TEXT("Stock controller"), Controller))
+					{
+						Pawn->SetActorLocation(FVector(0, 0, Pawn->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()));
+						Controller->Possess(Pawn);
+						FNavPathSharedPtr Selected;
+						const FVector Goal(500, 0, 0);
+						FAIMoveRequest Move(Goal);
+						Move.SetProjectGoalLocation(true).SetUsePathfinding(true).SetAllowPartialPath(false);
+						auto Request = Controller->MoveTo(Move, &Selected);
+						// Floor clearance can insert a short connector from the pawn to the first node.
+						const bool bMove = Request.Code == EPathFollowingRequestResult::RequestSuccessful && Selected &&
+							Selected->GetPathPoints().ContainsByPredicate([](const auto& Point)
+							{ return Point.Location.Equals(FVector(77, 12, 3), .1); });
+						TestTrue(TEXT("Standard controller move dispatch"), bMove);
+						UE_LOG(LogTemp, Display, TEXT("ENABLE_PROBE MoveTo case=%d follower=%s status=%d sentinel=%d"), Case,
+						       *GetNameSafe(Controller->GetPathFollowingComponent()->GetClass()), int32(Request.Code), bMove);
+						TestTrue(TEXT("Standard character reaches the goal"), bMove && FollowStockMove(*Controller, *Pawn, Goal));
+						Controller->StopMovement();
+					}
+
+					// Exercise UE streaming notifications independently of package loading.
+					auto* Provider = CastChecked<AMaxNavigationData>(Data);
+					auto* Main = UMaxNavigationSourceData::Find(World);
+					Main->bIncludeStreamingLevels = true;
+					auto* Chunk = NewObject<ULevel>(World);
+					auto* Extra = UMaxNavigationSourceData::Edit(*Chunk, UMaxNavigationSourceData::StaticClass());
+					auto* End = NewObject<UMaxNavPointBase>(Extra);
+					End->Location = FVector(8000, 0, 0);
+					Extra->NavigationPoints.Add(End);
+					End->NodeId = FGuid::NewGuid();
+					Main->NavigationPoints.Last()->NodeId = FGuid::NewGuid();
+					auto& Seam = Main->LevelLinks.AddDefaulted_GetRef();
+					Seam.From = Main->NavigationPoints.Last()->NodeId;
+					Seam.To = End->NodeId;
+					FPathFindingQuery ToStream(WS, *Data, FVector::ZeroVector, End->Location);
+					ToStream.SetAllowPartialPaths(false);
+					Provider->OnStreamingLevelAdded(Chunk, World);
+					TestTrue(TEXT("Route into newly visible graph"), System->FindPathSync(Agent, ToStream).IsSuccessful());
+					Provider->OnStreamingLevelRemoved(Chunk, World);
+					TestFalse(TEXT("Removed graph no longer reachable"), System->FindPathSync(Agent, ToStream).IsSuccessful());
+					Main->LevelLinks.Reset();
+				}
+			}
+		}
+		UE_LOG(LogTemp, Display, TEXT("ENABLE_PROBE case=%d marked=%d deferred=%d disabled=%d system=%s data=%s dispatch=%d dirtyChanged=%d"),
+		       Case, bMarked, bDeferred, bOff, *GetNameSafe(System), *GetNameSafe(Data), bSentinel, bChangedDirty);
 		World->DestroyWorld(false);
-		return false;
 	}
-	// Two stacked landings can have the same projected traffic. Only a
-	// neighbour whose vertical extent overlaps this pawn should steer it.
-	auto* Agent = World->SpawnActor<ACharacter>(FVector(0., 1000., 100.), FRotator::ZeroRotator);
-	auto* Other = World->SpawnActor<ACharacter>(FVector(100., 1000., 100.), FRotator::ZeroRotator);
-	if (TestNotNull(TEXT("Moving pawn"), Agent) && TestNotNull(TEXT("Neighbour"), Other))
-	{
-		auto* Strategy = NewObject<UMaxNavAvoidanceStrategy>();
-		FMaxAvoidanceContext Context;
-		Context.Feet = Agent->GetNavAgentLocation();
-		Context.Desired = FVector(350., 0., 0.);
-		Context.Radius = Agent->GetSimpleCollisionRadius();
-		Context.Neighbours.Add(Other);
-		const FVector Diverted = Strategy->Steer(Agent, Context);
-		TestTrue(TEXT("Pass on the right without gaining speed"), Diverted.Y > 0. && Diverted.Size() < 350.01);
-		Other->AddActorWorldOffset(FVector(0., 0., 400.));
-		TestTrue(TEXT("No conflict across floors"), Strategy->Steer(Agent, Context).Equals(Context.Desired));
-	}
-	auto Make = [Level](int32 X)
-	{
-		auto* N = NewObject<UMaxNavPointBase>(Level, Level->PointBase());
-		N->NodeId = FGuid::NewGuid();
-		N->Location = FVector(X, 0., 0.);
-		Level->NavigationPoints.Add(N);
-		return N;
-	};
-	auto* A = Make(0);
-	auto* B = Make(400);
-	Level->NavigationMode = EMaxRouteMode::Waypoints;
-	A->Links.Add(B);
-	auto* First = World->SpawnActor<ATargetPoint>();
-	auto* Second = World->SpawnActor<ATargetPoint>();
-	const FVector Mid(200., 0., 50.);
-	auto Route = [&](bool Reverse = false)
-	{
-		FMaxNavRequest Q{Reverse ? B->Location : A->Location, Reverse ? A->Location : B->Location};
-		return FMaxNavRoutePlanner::Find(*World, Q);
-	};
-	TestTrue(TEXT("Directed forward link"), Route().bComplete);
-	TestFalse(TEXT("No reverse shortcut"), Route(true).bComplete);
-	Areas->Block(First, Mid, 75.f);
-	Areas->Block(Second, Mid, 75.f);
-	TestFalse(TEXT("Blocked"), Route().bComplete);
-	TestTrue(TEXT("Outward escape"), !Areas->Test(FVector(210, 0, 0), B->Location, true));
-	TestTrue(TEXT("No re-entry"), Areas->Test(B->Location, FVector(210, 0, 0), true));
-	Areas->Release(First);
-	TestFalse(TEXT("Second owner remains"), Route().bComplete);
-	Areas->Release(Second);
-	TestTrue(TEXT("Last owner released"), Route().bComplete);
-	FMaxNavSnapshot Snapshot;
-	TestTrue(TEXT("Valid immutable capture"), Snapshot.Capture(*Level));
-	int32 Cancelled = 0;
-	const auto Token = Requests->Request(Level, A->NodeId, B->NodeId, [&Cancelled](FMaxNavAnswer R)
-	                                     { Cancelled += R.Status == EMaxNavCompletion::Cancelled ? 1 : 0; });
-	Requests->Cancel(Token);
-	Requests->Cancel(Token);
-	TestEqual(TEXT("Single cancellation"), Cancelled, 1);
-	A->Links.Reset();
-	Requests->Invalidate(*Level);
-	TestTrue(TEXT("Snapshot does not alias live links"), Snapshot.Graph.CanReach(0, 1));
-	TestFalse(TEXT("Disconnected"), Route().bComplete);
-	auto* Proxy = World->SpawnActor<ANavLinkProxy>();
-	if (TestNotNull(TEXT("UE navigation link"), Proxy))
-	{
-		auto& Links = Proxy->PointLinks;
-		Links.Reset();
-		FNavigationLink Link;
-		Link.Left = A->Location;
-		Link.Right = B->Location;
-		Link.Direction = ENavLinkDirection::LeftToRight;
-		Links.Add(Link);
-		TestTrue(TEXT("Simple link"), Route().bComplete);
-		TestFalse(TEXT("Simple link directed"), Route(true).bComplete);
-		Links.Reset();
-		Proxy->bSmartLinkIsRelevant = true;
-		Proxy->GetSmartLinkComp()->SetLinkData(A->Location, B->Location, ENavLinkDirection::LeftToRight);
-		Proxy->SetSmartLinkEnabled(true);
-		TestTrue(TEXT("Enabled smart link"), Route().bComplete);
-		TestFalse(TEXT("Smart link directed"), Route(true).bComplete);
-		Proxy->SetSmartLinkEnabled(false);
-		TestFalse(TEXT("Disabled smart link"), Route().bComplete);
-	}
-	World->DestroyWorld(false);
-	return true;
+	return !HasAnyErrors();
 }
 #endif

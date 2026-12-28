@@ -1,67 +1,61 @@
 #pragma once
 
-#include "Subsystems/WorldSubsystem.h"
-#include "MaxNavObstacles.generated.h"
+#include "CoreMinimal.h"
+#include "UObject/WeakObjectPtr.h"
+
+class AActor;
+class UWorld;
 
 class UShapeComponent;
-class UNavModifierComponent;
+class AMaxNavigationData;
 
-/** Per-world graph view of UE Dynamic Obstacles. Navigation data is optional. */
-UCLASS()
-
-class MAXNAVIGATION_API UMaxNavObstacleSubsystem : public UTickableWorldSubsystem
+/** Value-only copy for pathfinding threads. No scene access when evaluating a segment. */
+struct MAXNAVIGATION_API FMaxAreaMask
 {
-	GENERATED_BODY()
+	struct FRegion
+	{
+		FBox Bounds;
+		double RadiusSquared = 0.;
+		float Cost = 0.f;
+		float Entry = 0.f;
+		bool bHard = false;
+		bool operator==(const FRegion&) const = default;
+	};
 
+	TArray<FRegion> Regions;
+	double Lift = 50.;
+	double Radius = 31.;
+
+	/** Outward escape applies only to the initial segment of a trapped agent. */
+	bool Test(FVector A, FVector B, bool bLeaving, double* Penalty = nullptr) const;
+};
+
+/** Agent-local projection of UE navigation modifiers. Updated by the navigation dirty-area queue. */
+class MAXNAVIGATION_API FMaxNavAreas
+{
 public:
-	/** Place a world-fixed, owner-scoped exclusion sphere in cm. */
-	UFUNCTION(BlueprintCallable, Category = "Navigation")
+	static FMaxNavAreas* Get(UWorld* World, int32 AgentIndex = INDEX_NONE);
+	void Refresh(AMaxNavigationData& Owner);
+	void RegisterShape(UShapeComponent* Shape);
 	void Block(AActor* Owner, FVector Center, float Radius);
-
-	/** Remove only the scripted shapes belonging to this actor. */
-	UFUNCTION(BlueprintCallable, Category = "Navigation")
 	void Release(AActor* Owner);
-
-	/** True for hard areas. Soft areas add traversal cost through Penalty. */
+	void ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const;
 	bool Test(FVector A, FVector B, bool bLeaving, double* Penalty = nullptr) const;
 
-	/** Add an existing UE shape to the graph immediately. */
-	void RegisterShape(UShapeComponent* Shape);
-
-	/** Enumerate current debug bounds without exposing component references. Game thread only. */
-	void ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const;
-
-	/** Changes include moves, removal and changes of area class. */
 	uint32 Revision() const
 	{
 		return Serial;
 	}
 
-	virtual TStatId GetStatId() const override;
-	virtual void Tick(float DeltaTime) override;
-	virtual void OnWorldBeginPlay(UWorld& World) override;
-	virtual void Deinitialize() override;
+	const FMaxAreaMask& Snapshot() const
+	{
+		return Mask;
+	}
 
 private:
-	struct FEntry
-	{
-		TWeakObjectPtr<UShapeComponent> Shape;
-		FBox Bounds{ForceInit};
-		bool bHard = true;
-	};
-
-	struct FModifier
-	{
-		TWeakObjectPtr<UNavModifierComponent> Source;
-		FBox Bounds{ForceInit};
-		TWeakObjectPtr<UClass> Area;
-	};
-
-	TArray<FModifier> Modifiers;
-	TArray<FEntry> Entries;
+	FMaxAreaMask Mask;
+	TWeakObjectPtr<AMaxNavigationData> Data;
 	TArray<TWeakObjectPtr<UShapeComponent>> Created;
+	TArray<TWeakObjectPtr<UShapeComponent>> Immediate;
 	uint32 Serial = 0;
-	double NextPoll = 0.;
-	FDelegateHandle SpawnHandle;
-	void Observe(AActor* Actor);
 };

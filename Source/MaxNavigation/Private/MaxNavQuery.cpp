@@ -1,4 +1,6 @@
 #include "MaxNavQuery.h"
+#include "MaxNavigationData.h"
+#include "MaxNavSnapshot.h"
 
 #include "Trace/Trace.h"
 #include "VisualLogger/VisualLogger.h"
@@ -9,6 +11,7 @@
 #include "MaxNavObstacles.h"
 #include "Components/BrushComponent.h"
 #include "Engine/World.h"
+#include "Engine/LevelStreaming.h"
 #include "EngineUtils.h"
 #include "NavigationSystem.h"
 #include "Navigation/NavLinkProxy.h"
@@ -50,10 +53,10 @@ bool FMaxNavResult::Reached(const FMaxNavRequest& Request) const
 	return bComplete && !Points.IsEmpty() && FVector::DistSquared(Points.Last().Location, Request.Goal) <= FMath::Square(FMath::Max(0., Request.Tolerance));
 }
 
-FMaxNavPolicy FMaxNavRoutePlanner::Resolve(const UWorld& World, const FVector& Feet)
+FMaxNavPolicy FMaxNavRoutePlanner::Resolve(const UWorld& World, const FVector& Feet, int32 AgentIndex)
 {
 	const auto* Settings = GetDefault<UMaxNavProjectSettings>();
-	const auto* Level = Cast<AMaxNavWorldSettings>(World.GetWorldSettings());
+	const auto* Level = UMaxNavigationSourceData::Find(&World);
 	FMaxNavPolicy Result;
 	auto Apply = [&](EMaxRouteMode Mode, EMaxRoutePriority Priority)
 	{
@@ -71,14 +74,14 @@ FMaxNavPolicy FMaxNavRoutePlanner::Resolve(const UWorld& World, const FVector& F
 	{
 		Apply(Level->NavigationMode, Level->HybridPriority);
 	}
-	if (!Level || Level->NavigationPoints.IsEmpty())
+	if (!Level || !Level->HasGraph())
 	{
 		Result.Mode = EMaxRouteMode::Recast;
 	}
 	for (TActorIterator<AMaxNavigationVolume> It(&World); It; ++It)
 	{
 		const auto* Best = Result.Region;
-		if (!It->EncompassesPoint(Feet) || (Best && It->VolumePriority < Best->VolumePriority))
+		if (!It->SupportedAgents.Contains(AgentIndex) || !It->EncompassesPoint(Feet) || (Best && It->VolumePriority < Best->VolumePriority))
 		{
 			continue;
 		}
@@ -172,189 +175,17 @@ bool Project(const ARecastNavMesh& Mesh, FVector P, FVector& Out)
 	                                 { return FMath::Abs(H.Location.Z - Out.Z) > 18.; });
 }
 
-/** Match link endpoints on the same floor, bounded so an unrelated platform cannot be pulled into the graph. */
-int32 Closest(const AMaxNavWorldSettings& Level, FVector Feet, double Range, double Height, FName Exact = NAME_None)
+FMaxNavResult SearchPoints(UWorld& World, const UMaxNavigationSourceData& Level, const FMaxNavRequest& Q, const FMaxNavRoutePlanner::FBlocked& Excluded)
 {
-	int32 Best = INDEX_NONE;
-	double D = FMath::Square(Range);
-	for (int32 I = 0; I < Level.NavigationPoints.Num(); ++I)
-	{
-		const auto* P = Level.NavigationPoints[I].Get();
-		if (!P)
-		{
-			continue;
-		}
-		if (!Exact.IsNone())
-		{
-			if (P->Address == Exact)
-			{
-				return I;
-			}
-			continue;
-		}
-		const double Next = FVector::DistSquared(Feet, P->Location);
-		if (Next <= D && FMath::Abs(Feet.Z - P->Location.Z) <= Height)
-		{
-			Best = I;
-			D = Next;
-		}
-	}
-	return Best;
-}
-
-FMaxNavResult SearchPoints(UWorld& World, const AMaxNavWorldSettings& Level, const FMaxNavRequest& Q, const FMaxNavRoutePlanner::FBlocked& Excluded)
-{
-	const auto* Config = GetDefault<UMaxNavProjectSettings>();
-	const auto* Obstacles = World.GetSubsystem<UMaxNavObstacleSubsystem>();
-	const auto& Nodes = Level.NavigationPoints;
-	const int32 Start = Closest(Level, Q.Start, Config->FallbackSearchRadius, Config->FallbackHeight);
-	const int32 End = Closest(Level, Q.Goal, Config->GoalSearchRadius, Config->FallbackHeight, Q.Exact);
-	if (Start < 0 || End < 0)
-	{
-		return {};
-	}
-	// Unauthored attachments need an unobstructed approach. Never append a shortcut through a wall.
-	auto Clear = [&](const FVector& A, const FVector& B)
-	{
-		if (A.Equals(B, 1.))
-		{
-			return true;
-		}
-		const FVector Lift(0, 0, Config->ProbeHeight);
-		return !World.SweepTestByObjectType(A + Lift, B + Lift, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic),
-		                                    FCollisionShape::MakeSphere(Config->ProbeRadius));
-	};
-	if (!Clear(Q.Start, Nodes[Start]->Location) || !Clear(Nodes[End]->Location, Q.Goal))
-	{
-		return {};
-	}
-	MaxAIN::FGraph G;
-	G.Nodes.resize(Nodes.Num());
-	TMap<const UMaxNavPointBase*, int32> Indices;
-	TMap<FIntPoint, FNavLinkId> Smart;
-	for (int32 I = 0; I < Nodes.Num(); ++I)
-	{
-		if (!Nodes[I])
-		{
-			return {};
-		}
-		const auto V = Nodes[I]->Location;
-		Indices.Add(Nodes[I].Get(), I);
-		G.Nodes[I].Feet = {V.X, V.Y, V.Z};
-	}
-	auto Edge = [&](int32 A, int32 B)
-	{
-		const FVector X = Nodes[A]->Location, Y = Nodes[B]->Location;
-		double Cost = 0;
-		const bool Hard = Excluded(X, Y, A == Start && Q.Start.Equals(X, 1.));
-		if (!Hard && Obstacles)
-		{
-			Obstacles->Test(X, Y, false, &Cost);
-		}
-		G.Nodes[A].Edges.push_back({B, Hard ? 1 : 0, 0, Cost});
-	};
-	for (int32 I = 0; I < Nodes.Num(); ++I)
-	{
-		for (const auto& Link : Nodes[I]->Links)
-		{
-			if (auto* Target = Indices.Find(Link.Get()))
-			{
-				Edge(I, *Target);
-			}
-		}
-	}
-	for (TActorIterator<ANavLinkProxy> It(&World); It; ++It)
-	{
-		const FTransform Transform = It->GetActorTransform();
-		auto Add = [&](const FNavigationLink& Link, UNavLinkCustomComponent* Component)
-		{
-			const auto* Area = Link.GetAreaClass();
-			if (!Link.SupportedAgents.Contains(Q.AgentIndex) || (Area && Area->IsChildOf(UNavArea_Null::StaticClass())) ||
-			    (Component && !Component->IsLinkPathfindingAllowed(Q.Owner)))
-			{
-				return;
-			}
-			const auto A = Closest(Level, Transform.TransformPosition(Link.Left), 180., 60.);
-			const auto B = Closest(Level, Transform.TransformPosition(Link.Right), 180., 60.);
-			if (A < 0 || B < 0 || A == B)
-			{
-				return;
-			}
-			auto Connect = [&](int32 X, int32 Y)
-			{
-				Edge(X, Y);
-				if (Area && Area->IsChildOf(UNavArea::StaticClass()))
-				{
-					auto* Region = Area->GetDefaultObject<UNavArea>();
-					G.Nodes[X].Edges.back().Penalty += FMath::Max(0.f, Region->DefaultCost - 1.f) * FVector::Distance(Nodes[X]->Location, Nodes[Y]->Location) +
-					                                   FMath::Max(0.f, Region->GetFixedAreaEnteringCost());
-				}
-				if (Component)
-				{
-					Smart.Add(FIntPoint(X, Y), Component->GetId());
-				}
-			};
-			if (Link.Direction != ENavLinkDirection::RightToLeft)
-			{
-				Connect(A, B);
-			}
-			if (Link.Direction != ENavLinkDirection::LeftToRight)
-			{
-				Connect(B, A);
-			}
-		};
-		for (const auto& Link : It->PointLinks)
-		{
-			Add(Link, nullptr);
-		}
-		if (auto* C = It->GetSmartLinkComp(); It->bSmartLinkIsRelevant && C)
-		{
-			const auto Link = C->GetLinkModifier();
-			if (C->IsEnabled())
-			{
-				Add(Link, C);
-			}
-			else if (It->PointLinks.ContainsByPredicate([&](const FNavigationLink& Simple)
-			                                            { return (Simple.Left.Equals(Link.Left, 1.) && Simple.Right.Equals(Link.Right, 1.)) ||
-				                                                 (Simple.Left.Equals(Link.Right, 1.) && Simple.Right.Equals(Link.Left, 1.)); }))
-			{
-				UE_VLOG(*It, LogMaxNavigation, Warning, TEXT("A simple link bypasses the disabled Smart Link on %s"), *It->GetName());
-			}
-		}
-	}
-	G.Index();
-	const auto Route = G.Search(Start, End);
-	if (Route.Nodes.empty())
-	{
-		return {};
-	}
-	FMaxNavResult Result;
-	Result.Points.Emplace(Q.Start);
-	int32 Prev = -1;
-	for (const int32 I : Route.Nodes)
-	{
-		if (const auto* Id = Smart.Find(FIntPoint(Prev, I)))
-		{
-			Result.Points.Last().CustomNavLinkId = *Id;
-		}
-		const FVector V = Nodes[I]->Location;
-		if (!Result.Points.Last().Location.Equals(V, 1.))
-		{
-			Result.Points.Emplace(V);
-		}
-		Prev = I;
-	}
-	Result.Cost = Route.Cost;
-	Result.bComplete = Route.Status == MaxAIN::EResult::Complete;
-	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.Goal, 1.))
-	{
-		Result.Points.Emplace(Q.Goal);
-	}
-	return Result;
+	// Explicit provider calls may have a querier-dependent smart link or segment veto.
+	FMaxNavSnapshot Local;
+	const auto* Areas = FMaxNavAreas::Get(&World, Q.AgentIndex);
+	Local.Build(World, &Level, Q.AgentIndex, Areas ? Areas->Snapshot() : FMaxAreaMask{}, Q.Owner, Excluded);
+	return Local.Route(Q, &World);
 }
 } // namespace
 
-int32 FMaxNavRoutePlanner::BuildTransitions(AMaxNavWorldSettings& Level)
+int32 FMaxNavRoutePlanner::BuildTransitions(UMaxNavigationSourceData& Level)
 {
 	auto* Mesh = MeshFor(*Level.GetWorld(), 0);
 	if (!Mesh)
@@ -409,8 +240,8 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 	{
 		return {};
 	}
-	const auto* Level = Cast<AMaxNavWorldSettings>(World.GetWorldSettings());
-	const auto* Obstacles = World.GetSubsystem<UMaxNavObstacleSubsystem>();
+	const auto* Level = UMaxNavigationSourceData::Find(&World);
+	const auto* Obstacles = FMaxNavAreas::Get(&World, Query.AgentIndex);
 	auto Excluded = [&](FVector A, FVector B, bool Leave)
 	{
 		return (Blocked && Blocked(A, B, Leave)) || (Obstacles && Obstacles->Test(A, B, Leave));
@@ -431,7 +262,7 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 				const int32 N = FMath::Max(1, FMath::CeilToInt(FVector::Distance(A, B) / 30.));
 				for (int32 J = 0; J < N; ++J)
 				{
-					const auto Policy = Resolve(World, FMath::Lerp(A, B, (J + .5) / N));
+					const auto Policy = Resolve(World, FMath::Lerp(A, B, (J + .5) / N), Query.AgentIndex);
 					if ((Result.bUsedRecast && Policy.Mode == EMaxRouteMode::Waypoints) ||
 					    (!Result.bUsedRecast && Policy.Mode == EMaxRouteMode::Recast))
 					{
@@ -478,7 +309,11 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		}
 		FPathFindingQuery Path(Q.Owner ? Q.Owner : &World, *Mesh, Start, Goal);
 		Path.SetAllowPartialPaths(Q.bAllowPartial);
-		const auto Found = FNavigationSystem::GetCurrent<UNavigationSystemV1>(&World)->FindPathSync(Path);
+		if (Q.Filter)
+		{
+			Path.QueryFilter = Q.Filter;
+		}
+		const auto Found = AMaxNavigationData::SearchSurface(Mesh->GetConfig(), Path);
 		if (!Found.IsSuccessful() || !Found.Path.IsValid())
 		{
 			return {};
@@ -503,22 +338,14 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		Report(Result, Start, true);
 		return Result;
 	};
-	auto Direct = Select(Resolve(World, Query.Start), Query, Points, Surface);
+	auto Direct = Select(Resolve(World, Query.Start, Query.AgentIndex), Query, Points, Surface);
 	if (Direct.bComplete || (!Mesh && !ProjectFloor) || !Level || Level->Transitions.IsEmpty())
 	{
 		return Direct;
 	}
 
 	// A vertex is a real handoff, not a polygon ref. Re-project after tile rebuilds.
-	struct FPortal
-	{
-		const UMaxNavPointBase* Point;
-		FVector Floor;
-		bool Enter;
-		bool Leave;
-	};
-
-	TArray<FPortal> Portals;
+	TArray<FMaxNavSnapshot::FPortal> Portals;
 	for (const auto& T : Level->Transitions)
 	{
 		const auto* P = Level->NavigationPoints.FindByPredicate([&](const auto& N)
@@ -527,10 +354,17 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		if (P && (ProjectFloor ? ProjectFloor(T.Surface, Floor) : Project(*Mesh, T.Surface, Floor)) && !Floor.ContainsNaN() && FMath::Abs((*P)->Location.Z - Floor.Z) < 45. &&
 		    FVector::DistSquared2D((*P)->Location, Floor) <= FMath::Square(150.) && !Excluded((*P)->Location, Floor, false))
 		{
-			Portals.Add({P->Get(), Floor, T.bEnterMesh, T.bLeaveMesh});
+			Portals.Add({(*P)->Location, (*P)->Address, Floor, T.bEnterMesh, T.bLeaveMesh});
 		}
 	}
 
+	return FMaxNavSnapshot::Compose(Query, Resolve(World, Query.Start, Query.AgentIndex), MoveTemp(Direct), Portals, Points, Surface);
+}
+
+FMaxNavResult FMaxNavSnapshot::Compose(const FMaxNavRequest& Query, const FMaxNavPolicy& Policy, FMaxNavResult Direct,
+                                       const TArray<FPortal>& Portals, const FMaxNavRoutePlanner::FSearch& Points,
+                                       const FMaxNavRoutePlanner::FSearch& Surface)
+{
 	// Search both endpoints of each portal. An improvement in route cost may reopen a destination.
 	struct FState
 	{
@@ -542,7 +376,6 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 
 	TArray<FState> Open;
 	TMap<int32, double> BestCost;
-	const auto Policy = Resolve(World, Query.Start);
 	for (bool UseMesh : {false, true})
 	{
 		if ((UseMesh && Policy.Mode != EMaxRouteMode::Waypoints) || (!UseMesh && Policy.Mode != EMaxRouteMode::Recast))
@@ -606,11 +439,11 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 				continue;
 			}
 			auto Leg = Request;
-			Leg.Goal = Current.Mesh ? T.Floor : T.Point->Location;
-			Leg.Exact = Current.Mesh ? NAME_None : T.Point->Address;
+			Leg.Goal = Current.Mesh ? T.Floor : T.Location;
+			Leg.Exact = Current.Mesh ? NAME_None : T.Address;
 			if (auto Prefix = Try(Leg); Prefix.bComplete)
 			{
-				const FVector Exit = Current.Mesh ? T.Point->Location : T.Floor;
+				const FVector Exit = Current.Mesh ? T.Location : T.Floor;
 				if (!Prefix.Points.Last().Location.Equals(Exit, .01))
 				{
 					Prefix.Points.Emplace(Exit);
@@ -626,4 +459,332 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 			}
 		}
 	}
+}
+
+FIntVector FMaxNavSnapshot::Cell(FVector P)
+{
+	return FIntVector(FMath::FloorToInt(P.X / 400.), FMath::FloorToInt(P.Y / 400.), FMath::FloorToInt(P.Z / 240.));
+}
+
+int32 FMaxNavSnapshot::Closest(FVector P, FVector Extent, FName Exact) const
+{
+	if (!Exact.IsNone())
+	{
+		return Addresses.FindRef(Exact, INDEX_NONE);
+	}
+	if (Positions.IsEmpty() || P.ContainsNaN() || Extent.ContainsNaN())
+	{
+		return INDEX_NONE;
+	}
+	const FBox Search(P - Extent, P + Extent);
+	if (!Search.Intersect(Bounds))
+	{
+		return INDEX_NONE;
+	}
+	const auto Min = Cell(Search.Min.ComponentMax(Bounds.Min));
+	const auto Max = Cell(Search.Max.ComponentMin(Bounds.Max));
+	double Best = DBL_MAX;
+	int32 Index = INDEX_NONE;
+	auto Visit = [&](int32 I)
+	{
+		const double D = FVector::DistSquared(P, Positions[I]);
+		if ((D < Best || (D == Best && I < Index)) && Search.IsInsideOrOn(Positions[I]))
+		{
+			Index = I;
+			Best = D;
+		}
+	};
+	if (double(Max.X - Min.X + 1) * (Max.Y - Min.Y + 1) * (Max.Z - Min.Z + 1) > Positions.Num())
+	{
+		for (int32 I = 0; I < Positions.Num(); ++I)
+		{
+			Visit(I);
+		}
+		return Index;
+	}
+	for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
+	{
+		for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
+		{
+			for (int32 X = Min.X; X <= Max.X; ++X)
+			{
+				if (const auto* Group = Cells.Find(FIntVector(X, Y, Z)))
+				{
+					for (int32 I : *Group)
+					{
+						Visit(I);
+					}
+				}
+			}
+		}
+	}
+	return Index;
+}
+
+FMaxNavPolicy FMaxNavSnapshot::Resolve(FVector P) const
+{
+	auto Policy = DefaultPolicy;
+	for (const auto& Zone : Zones)
+	{
+		if (Zone.Box.IsInsideOrOn(P))
+		{
+			if (Zone.Mode != EMaxRouteMode::Inherit)
+			{
+				Policy.Mode = Zone.Mode;
+			}
+			if (Zone.Priority != EMaxRoutePriority::Inherit)
+			{
+				Policy.Priority = Zone.Priority;
+			}
+			break;
+		}
+	}
+	return Policy;
+}
+
+void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent, const FMaxAreaMask& Areas, const UObject* Owner, FMaxNavRoutePlanner::FBlocked Veto,
+                            TConstArrayView<TWeakObjectPtr<ULevel>> Fragments)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_PublishGraph);
+	const auto* Settings = GetDefault<UMaxNavProjectSettings>();
+	StartRadius = Settings->FallbackSearchRadius;
+	GoalRadius = Settings->GoalSearchRadius;
+	Height = Settings->FallbackHeight;
+	Mask = Areas;
+	AgentIndex = Agent;
+	DefaultPolicy.Mode = Source && Source->HasGraph() ? (Source->NavigationMode == EMaxRouteMode::Inherit ? Settings->Mode : Source->NavigationMode) : EMaxRouteMode::Recast;
+	DefaultPolicy.Priority = Source && Source->HybridPriority != EMaxRoutePriority::Inherit ? Source->HybridPriority : Settings->Priority;
+	for (TActorIterator<AMaxNavigationVolume> It(&World); It; ++It)
+	{
+		if (It->SupportedAgents.Contains(Agent))
+		{
+			Zones.Add({It->GetComponentsBoundingBox(true), It->Mode, It->HybridPriority, It->VolumePriority});
+		}
+	}
+	Zones.StableSort([](const FZone& A, const FZone& B)
+	                 { return A.Order == B.Order ? A.Box.GetVolume() < B.Box.GetVolume() : A.Order > B.Order; });
+	if (!Source)
+	{
+		return;
+	}
+	// Flatten level-local records once, keeping the source UObjects out of the published view.
+	TArray<TObjectPtr<UMaxNavPointBase>> Nodes;
+	auto Append = [&](const UMaxNavigationSourceData& Fragment, const FTransform& Transform)
+	{
+		for (const auto& Node : Fragment.NavigationPoints)
+		{
+			if (Node && !Node->Location.ContainsNaN())
+			{
+				Nodes.Add(Node);
+				Positions.Add(Transform.TransformPosition(Node->Location));
+			}
+		}
+		for (const auto& Portal : Fragment.Transitions)
+		{
+			const auto* P = Fragment.NavigationPoints.FindByPredicate([&](const auto& Node)
+			                                                          { return Node && Node->NodeId == Portal.Point; });
+			if (P)
+			{
+				Handoffs.Add({Transform.TransformPosition((*P)->Location), (*P)->Address,
+				              Transform.TransformPosition(Portal.Surface), Portal.bEnterMesh, Portal.bLeaveMesh});
+			}
+		}
+	};
+	Append(*Source, FTransform::Identity);
+	for (const auto& Entry : Fragments)
+	{
+		auto* Level = Entry.Get();
+		const auto* Fragment = UMaxNavigationSourceData::FindOnLevel(Level);
+		if (!Fragment || !Fragment->GraphAgents.Contains(Agent))
+		{
+			continue;
+		}
+		FTransform Transform = FTransform::Identity;
+		for (const ULevelStreaming* Stream : World.GetStreamingLevels())
+		{
+			if (Stream && Stream->GetLoadedLevel() == Level)
+			{
+				Transform = Stream->LevelTransform;
+				break;
+			}
+		}
+		Append(*Fragment, Transform);
+	}
+	auto& G = Graph;
+	TMap<const UMaxNavPointBase*, int32> Indices;
+	G.Nodes.resize(Nodes.Num());
+	for (int32 I = 0; I < Nodes.Num(); ++I)
+	{
+		const auto* Node = Nodes[I].Get();
+		const FVector V = Positions[I];
+		G.Nodes[I].Feet = {V.X, V.Y, V.Z};
+		Cells.FindOrAdd(Cell(V)).Add(I);
+		Indices.Add(Node, I);
+		if (!Node->Address.IsNone())
+		{
+			Addresses.FindOrAdd(Node->Address, I);
+		}
+		Bounds += V;
+	}
+	auto Edge = [&](int32 A, int32 B)
+	{
+		double Cost = 0.;
+		const bool Blocked = Mask.Test(Positions[A], Positions[B], false, &Cost) || (Veto && Veto(Positions[A], Positions[B], false));
+		G.Nodes[A].Edges.push_back({B, Blocked ? 1 : 0, 0, Cost});
+	};
+	for (int32 I = 0; I < Nodes.Num(); ++I)
+	{
+		for (const auto& Link : Nodes[I]->Links)
+		{
+			if (const auto* To = Indices.Find(Link.Get()))
+			{
+				Edge(I, *To);
+			}
+		}
+	}
+	if (Source->bIncludeStreamingLevels && !Source->LevelLinks.IsEmpty())
+	{
+		TMap<FGuid, int32> Loaded;
+		for (int32 I = 0; I < Nodes.Num(); ++I)
+		{
+			const FGuid Id = Nodes[I]->NodeId;
+			if (Id.IsValid())
+			{
+				// The same level can be instantiated twice. Never link to an arbitrary instance.
+				const bool bDuplicate = Loaded.Contains(Id);
+				Loaded.Add(Id, bDuplicate ? INDEX_NONE : I);
+			}
+		}
+		for (const auto& Seam : Source->LevelLinks)
+		{
+			const int32 From = Loaded.FindRef(Seam.From, INDEX_NONE);
+			const int32 To = Loaded.FindRef(Seam.To, INDEX_NONE);
+			if (From != INDEX_NONE && To != INDEX_NONE && From != To)
+			{
+				Edge(From, To);
+			}
+		}
+	}
+	for (TActorIterator<ANavLinkProxy> It(&World); It; ++It)
+	{
+		bHasLinks = true;
+		const FTransform Transform = It->GetActorTransform();
+		auto Add = [&](const FNavigationLink& Link, UNavLinkCustomComponent* Component)
+		{
+			const auto* Area = Link.GetAreaClass();
+			if (!Link.SupportedAgents.Contains(Agent) || (Area && Area->IsChildOf(UNavArea_Null::StaticClass())) ||
+			    (Component && Owner && !Component->IsLinkPathfindingAllowed(Owner)))
+			{
+				return;
+			}
+			const auto A = Closest(Transform.TransformPosition(Link.Left), FVector(180., 180., 60.));
+			const auto B = Closest(Transform.TransformPosition(Link.Right), FVector(180., 180., 60.));
+			if (A < 0 || B < 0 || A == B)
+			{
+				return;
+			}
+			auto Connect = [&](int32 X, int32 Y)
+			{
+				Edge(X, Y);
+				if (Area && Area->IsChildOf(UNavArea::StaticClass()))
+				{
+					auto* Region = Area->GetDefaultObject<UNavArea>();
+					G.Nodes[X].Edges.back().Penalty += FMath::Max(0.f, Region->DefaultCost - 1.f) * FVector::Distance(Positions[X], Positions[Y]) +
+					                                   FMath::Max(0.f, Region->GetFixedAreaEnteringCost());
+				}
+				if (Component)
+				{
+					Smart.Add(FIntPoint(X, Y), Component->GetId());
+				}
+			};
+			if (Link.Direction != ENavLinkDirection::RightToLeft)
+			{
+				Connect(A, B);
+			}
+			if (Link.Direction != ENavLinkDirection::LeftToRight)
+			{
+				Connect(B, A);
+			}
+		};
+		for (const auto& Link : It->PointLinks)
+		{
+			Add(Link, nullptr);
+		}
+		if (auto* C = It->GetSmartLinkComp(); It->bSmartLinkIsRelevant && C)
+		{
+			const auto Link = C->GetLinkModifier();
+			if (C->IsEnabled())
+			{
+				Add(Link, C);
+			}
+			else if (It->PointLinks.ContainsByPredicate([&](const FNavigationLink& Simple)
+			                                            { return (Simple.Left.Equals(Link.Left, 1.) && Simple.Right.Equals(Link.Right, 1.)) ||
+				                                                 (Simple.Left.Equals(Link.Right, 1.) && Simple.Right.Equals(Link.Left, 1.)); }))
+			{
+				UE_VLOG(*It, LogMaxNavigation, Warning, TEXT("A simple link bypasses the disabled Smart Link on %s"), *It->GetName());
+			}
+		}
+	}
+	G.Index();
+}
+
+FMaxNavResult FMaxNavSnapshot::Route(const FMaxNavRequest& Q, UWorld* CollisionWorld) const
+{
+	const int32 A = Closest(Q.Start, FVector(StartRadius, StartRadius, Height));
+	const int32 B = Closest(Q.Goal, FVector(GoalRadius, GoalRadius, Height), Q.Exact);
+	if (A < 0 || B < 0)
+	{
+		return {};
+	}
+	auto Clear = [&](FVector From, FVector To, bool Leaving)
+	{
+		if (From.Equals(To, 1.))
+		{
+			return true;
+		}
+		if (Mask.Test(From, To, Leaving))
+		{
+			return false;
+		}
+		if (!CollisionWorld)
+		{
+			return true;
+		}
+		const FVector Lift(0, 0, Mask.Lift);
+		return !CollisionWorld->SweepTestByObjectType(From + Lift, To + Lift, FQuat::Identity,
+		                                              FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionShape::MakeSphere(GetDefault<UMaxNavProjectSettings>()->ProbeRadius));
+	};
+	if (!Clear(Q.Start, Positions[A], true) || !Clear(Positions[B], Q.Goal, false))
+	{
+		return {};
+	}
+	const auto Path = Graph.Search(A, B);
+	if (Path.Nodes.empty())
+	{
+		return {};
+	}
+	FMaxNavResult Result;
+	Result.Points.Emplace(Q.Start);
+	int32 Previous = INDEX_NONE;
+	for (int32 I : Path.Nodes)
+	{
+		if (const auto* Id = Smart.Find(FIntPoint(Previous, I)))
+		{
+			Result.Points.Last().CustomNavLinkId = *Id;
+		}
+		if (!Result.Points.Last().Location.Equals(Positions[I], 1.))
+		{
+			Result.Points.Emplace(Positions[I]);
+		}
+		Result.Points.Last().NodeRef = NavNodeRef(I + 1);
+		Previous = I;
+	}
+	Result.bComplete = Path.Status == MaxAIN::EResult::Complete;
+	Result.Cost = Path.Cost + FVector::Distance(Q.Start, Positions[A]);
+	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.Goal, 1.))
+	{
+		Result.Points.Emplace(Q.Goal);
+		Result.Cost += FVector::Distance(Q.Goal, Positions[B]);
+	}
+	return Result;
 }
