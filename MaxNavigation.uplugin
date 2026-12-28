@@ -1,0 +1,34 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "0.1.0",
+    "FriendlyName": "MaxNavigation",
+    "Category": "AI",
+    "Description": "Directed waypoints, navigation policy volumes and Recast routing",
+    "CanContainContent": false,
+    "EnabledByDefault": false,
+    "Modules": [
+        {
+            "Name": "MaxNavigation",
+            "Type": "Runtime",
+            "LoadingPhase": "PreDefault"
+        },
+        {
+            "Name": "MaxNavigationEditor",
+            "Type": "Editor",
+            "LoadingPhase": "PostEngineInit"
+        },
+        {
+            "Name": "MaxNavigationInsights",
+            "Type": "EditorAndProgram",
+            "LoadingPhase": "Default",
+            "ProgramAllowList": [
+                "UnrealInsights"
+            ]
+        }
+    ],
+    "Plugins": [],
+    "SupportedPrograms": [
+        "UnrealInsights"
+    ]
+}
