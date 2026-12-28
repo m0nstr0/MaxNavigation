@@ -68,6 +68,11 @@ void UMaxNavigationSystem::Prepare(UWorld* World, const UWorld::InitializationVa
 void UMaxNavigationSystem::Configure(const UNavigationSystemConfig& Config)
 {
 	Super::Configure(Config);
+	UClass* Provider = GetDefault<UMaxNavProjectSettings>()->NavigationDataClass.LoadSynchronous();
+	if (!Provider || !Provider->IsChildOf(AMaxNavigationData::StaticClass()) || Provider->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated))
+	{
+		Provider = AMaxNavigationData::StaticClass();
+	}
 	const auto* Graph = UMaxNavigationSourceData::Find(GetWorld());
 	for (int32 Index = 0; Index < SupportedAgents.Num(); ++Index)
 	{
@@ -75,8 +80,8 @@ void UMaxNavigationSystem::Configure(const UNavigationSystemConfig& Config)
 		const bool bParticipates = !Graph || Graph->GraphAgents.Contains(Index);
 		if (bParticipates && Agent.GetNavDataClass<ANavigationData>() == ARecastNavMesh::StaticClass())
 		{
-			Agent.SetNavDataClass(AMaxNavigationData::StaticClass());
-			Agent.SetPreferredNavData(AMaxNavigationData::StaticClass());
+			Agent.SetNavDataClass(Provider);
+			Agent.SetPreferredNavData(Provider);
 		}
 	}
 }
@@ -108,7 +113,7 @@ void UMaxNavigationSystem::CreateCrowdManager()
 {
 	if (!GetWorld() || UsesSurface(*GetWorld(), INDEX_NONE) ||
 	    SupportedAgents.ContainsByPredicate([](const FNavDataConfig& Agent)
-	    { return Agent.GetNavDataClass<ANavigationData>() != AMaxNavigationData::StaticClass(); }))
+	    { const UClass* Type = Agent.GetNavDataClass<ANavigationData>(); return !Type || !Type->IsChildOf(AMaxNavigationData::StaticClass()); }))
 	{
 		Super::CreateCrowdManager();
 	}

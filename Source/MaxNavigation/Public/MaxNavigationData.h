@@ -2,6 +2,7 @@
 
 #include "NavMesh/RecastNavMesh.h"
 #include "MaxNavObstacles.h"
+#include "MaxNavQuery.h"
 #include "MaxNavigationData.generated.h"
 
 struct FMaxNavSnapshot;
@@ -16,10 +17,20 @@ struct MAXNAVIGATION_API FMaxNavigationPath : FNavigationPath
 		PathType = Type;
 	}
 
+	/** Named goal and retry hint persist when UE recalculates this same path. */
+	FName Exact;
+	FName Deferred;
+	uint32 MoveId = 0;
+	FMaxRouteInfo Info;
+	TArray<double> CumulativeCosts;
 	double Cost = 0.;
 	bool bUsedRecast = false;
 	bool bFallback = false;
 	virtual FVector::FReal GetCostFromIndex(int32 Index) const override;
+	virtual FVector::FReal GetCostFromNode(NavNodeRef Node) const override;
+
+	/** Advance only when a follower commits to a segment. */
+	int32 FirstRemainingSegment = 0;
 };
 
 /** Single registered provider per agent. The level is authoritative for authored point data. */
@@ -103,7 +114,27 @@ public:
 	/** Handle one-based graph references locally and forward polygon references to Recast. */
 	virtual bool DoesNodeContainLocation(NavNodeRef NodeRef, const FVector& WorldSpaceLocation) const override;
 
+	/** Stable name for graph nodes only. Polygon references are never array indices. */
+	FName GetPointAddress(NavNodeRef Ref) const;
+
+	/** Collect reachable anchors in one directed traversal with the selected query filter. */
+	void GetReachablePoints(FVector Feet, const UObject* Querier, FSharedConstNavQueryFilter Filter, TSet<FName>& Out) const;
+
+	/** Replace temporary hazards independently of graph topology. */
+	void UpdateHazards(TArray<FSphere> NewHazards);
+
+	uint32 GetLinkRevision() const { return Revision; }
+
+protected:
+	/** Build extension data on the game thread. Workers only see the immutable result. */
+	virtual TSharedPtr<const IMaxNavAnchors, ESPMode::ThreadSafe> BuildAnchorRules(TConstArrayView<TObjectPtr<UMaxNavPointBase>> Nodes, TArray<int32>& Groups) { return {}; }
+
 private:
+	friend struct FMaxNavSnapshot;
+	friend class FMaxNavRoutePlanner;
+	uint32 Revision = 0;
+	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> ActiveHazards;
+
 	/** Pin the current version for a query without keeping the publication lock during search. */
 	TSharedPtr<const FMaxNavSnapshot, ESPMode::ThreadSafe> Read() const;
 	/** Only the game thread reads level objects. Worker queries pin immutable positions and edges. */

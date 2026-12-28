@@ -83,7 +83,7 @@ bool FGraph::CanReach(int From, int To) const
 	return From >= 0 && To >= 0 && From < int(Groups.size()) && To < int(Groups.size()) && Reach[Groups[From]][Groups[To]] != 0;
 }
 
-std::vector<uint8_t> FGraph::Flood(int From) const
+std::vector<uint8_t> FGraph::Flood(int From, const ITraversal* Rules) const
 {
 	std::vector<uint8_t> Seen(Nodes.size());
 	if (From < 0 || From >= int(Nodes.size()))
@@ -96,7 +96,7 @@ std::vector<uint8_t> FGraph::Flood(int From) const
 	{
 		for (const auto& Edge : Nodes[Queue[K]].Edges)
 		{
-			if (!Edge.Hard && !Seen[Edge.To])
+			if (!Edge.Hard && !Seen[Edge.To] && (!Rules || Rules->Cost(Queue[K], Edge, Nodes[Queue[K]].Feet.Distance(Nodes[Edge.To].Feet)) >= 0.))
 			{
 				Seen[Edge.To] = 1;
 				Queue.push_back(Edge.To);
@@ -106,7 +106,7 @@ std::vector<uint8_t> FGraph::Flood(int From) const
 	return Seen;
 }
 
-FRoute FGraph::Search(int From, int To) const
+FRoute FGraph::Search(int From, int To, const ITraversal* Rules) const
 {
 	FRoute Result;
 	if (From < 0 || From >= int(Nodes.size()))
@@ -140,8 +140,12 @@ FRoute FGraph::Search(int From, int To) const
 	const double Infinity = std::numeric_limits<double>::max();
 	std::vector<double> Cost(Nodes.size());
 	std::vector<int> Prev(Nodes.size());
-	for (int Pass = (Nodes[From].Danger || Nodes[To].Danger) ? 1 : 0; Pass <= 1; ++Pass)
+	std::vector<int> Link(Nodes.size(), -1);
+	FRoute Prefix;
+	for (int Pass = (Nodes[From].Danger || Nodes[To].Danger || (Rules && (Rules->Dangerous(From, From) || Rules->Dangerous(To, To)))) ? 1 : 0; Pass <= 1; ++Pass)
 	{
+		bool SkippedDanger = false;
+		Result.BlockedFrom = Result.BlockedTo = -1;
 		std::fill(Cost.begin(), Cost.end(), Infinity);
 		Cost[From] = 0;
 		std::priority_queue<FEntry> Open;
@@ -166,7 +170,9 @@ FRoute FGraph::Search(int From, int To) const
 			for (const FEdge& Edge : Nodes[U].Edges)
 			{
 				const int V = Edge.To;
-				if (Edge.Hard)
+				const double Distance = Nodes[U].Feet.Distance(Nodes[V].Feet);
+				const double Weight = Rules ? Rules->Cost(U, Edge, Distance) : Distance + std::max(0., Edge.Penalty);
+				if (Edge.Hard || Weight < 0.)
 				{
 					const double H = Estimate(U);
 					if (H < Closest)
@@ -177,15 +183,17 @@ FRoute FGraph::Search(int From, int To) const
 					}
 					continue;
 				}
-				if (!Pass && Edge.Danger)
+				if (!Pass && (Edge.Danger || (Rules && Rules->Dangerous(U, V))))
 				{
+					SkippedDanger = true;
 					continue;
 				}
-				const double Next = Cost[U] + Nodes[U].Feet.Distance(Nodes[V].Feet) + std::max(0., Edge.Penalty);
+				const double Next = Cost[U] + Weight;
 				if (Next < Cost[V])
 				{
 					Cost[V] = Next;
 					Prev[V] = U;
+					Link[V] = Edge.Link;
 					Open.push({V, Next, Next + Estimate(V)});
 				}
 			}
@@ -200,6 +208,10 @@ FRoute FGraph::Search(int From, int To) const
 		}
 		if (End < 0)
 		{
+			if (!SkippedDanger)
+			{
+				break;
+			}
 			continue;
 		}
 		Result.Status = End == To ? EResult::Complete : EResult::Partial;
@@ -208,13 +220,28 @@ FRoute FGraph::Search(int From, int To) const
 		for (int I = End;; I = Prev[I])
 		{
 			Result.Nodes.push_back(I);
+			Result.CumulativeCosts.push_back(Cost[I]);
+			Result.IncomingLinks.push_back(Link[I]);
 			if (I == From)
 			{
 				break;
 			}
 		}
 		std::reverse(Result.Nodes.begin(), Result.Nodes.end());
-		return Result;
+		std::reverse(Result.CumulativeCosts.begin(), Result.CumulativeCosts.end());
+		std::reverse(Result.IncomingLinks.begin(), Result.IncomingLinks.end());
+		// A closed shortcut must not hide a complete detour through a hazard.
+		if (SkippedDanger && End != To)
+		{
+			Prefix = std::move(Result);
+			Result = FRoute{};
+			continue;
+		}
+		return End == To || Prefix.Nodes.empty() ? Result : Prefix;
+	}
+	if (!Prefix.Nodes.empty())
+	{
+		return Prefix;
 	}
 	Result.Status = EResult::Blocked;
 	return Result;

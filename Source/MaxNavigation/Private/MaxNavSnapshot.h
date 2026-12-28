@@ -39,6 +39,15 @@ struct FMaxNavSnapshot
 	TMap<FIntVector, TArray<int32>> Cells;
 	TMap<FName, int32> Addresses;
 	TMap<FIntPoint, FNavLinkId> Smart;
+	TArray<FNavLinkId> LinkIds;
+	TArray<TWeakObjectPtr<class UNavLinkCustomComponent>> LinkOwners;
+	TArray<FName> Names;
+	TArray<int32> Groups;
+	TSharedPtr<const IMaxNavAnchors, ESPMode::ThreadSafe> Rules;
+	double ProbeRadius = 0.;
+	double StartLift = 0.;
+	double FlatTolerance = 0.;
+	bool bStreaming = false;
 	FBox Bounds{ForceInit};
 	double StartRadius = 0.;
 	double GoalRadius = 0.;
@@ -47,10 +56,11 @@ struct FMaxNavSnapshot
 	bool bHasLinks = false;
 
 	void Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent, const FMaxAreaMask& Areas,
-	           const UObject* Owner = nullptr, FMaxNavRoutePlanner::FBlocked Veto = {},
-	           TConstArrayView<TWeakObjectPtr<ULevel>> Fragments = {});
+	           TConstArrayView<TWeakObjectPtr<ULevel>> Fragments = {}, AMaxNavigationData* Provider = nullptr);
+	void DeniedLinks(const UObject* Owner, TSet<int32>& Out) const;
+	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World) const;
 	int32 Closest(FVector P, FVector Extent, FName Exact = NAME_None) const;
-	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld) const;
+	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
 	FMaxNavPolicy Resolve(FVector P) const;
 	static FIntVector Cell(FVector P);
 };

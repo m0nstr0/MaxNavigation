@@ -6,6 +6,8 @@
 #include "GameFramework/WorldSettings.h"
 #include "AIController.h"
 #include "Components/BoxComponent.h"
+#include "Components/SphereComponent.h"
+#include "NavAreas/NavArea_Obstacle.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Character.h"
@@ -99,7 +101,7 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 		if (System && !System->GetSupportedAgents().IsEmpty())
 		{
 			const auto Agent = System->GetSupportedAgents()[0];
-			TestTrue(TEXT("Correct agent class"), Agent.GetNavDataClass<ANavigationData>() == (bExpectHook && Case != 6 ? AMaxNavigationData::StaticClass() : ARecastNavMesh::StaticClass()));
+			TestTrue(TEXT("Correct agent class"), (bExpectHook && Case != 6) ? Agent.GetNavDataClass<ANavigationData>()->IsChildOf(AMaxNavigationData::StaticClass()) : Agent.GetNavDataClass<ANavigationData>() == ARecastNavMesh::StaticClass());
 			if (bExpectHook && Case != 6)
 			{
 				// Test UE automatic creation with no ARecastNavMesh or bounds present.
@@ -133,6 +135,36 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 					TestFalse(TEXT("Dynamic exclusion changes the directed path"), System->FindPathSync(Agent, Query).IsSuccessful());
 					Areas.Release(WS);
 					TestTrue(TEXT("Released exclusion restores the path"), System->FindPathSync(Agent, Query).IsSuccessful());
+					// Two filters on one provider must not change one another or rebuild topology.
+					auto* Zone = NewObject<USphereComponent>(WS);
+					Zone->InitSphereRadius(45.f);
+					Zone->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+					Zone->SetWorldLocation(Blocker);
+					Zone->bDynamicObstacle = true;
+					Zone->SetAreaClassOverride(UNavArea_Obstacle::StaticClass());
+					Zone->SetCanEverAffectNavigation(true);
+					Zone->RegisterComponent();
+					Areas.RegisterShape(Zone);
+					const int32 AreaId = Data->GetAreaID(UNavArea_Obstacle::StaticClass());
+					TestTrue(TEXT("Registered weighted area"), AreaId >= 0 && AreaId < 64);
+					if (AreaId >= 0 && AreaId < 64)
+					{
+						const uint32 Revision = CastChecked<AMaxNavigationData>(Data)->GetLinkRevision();
+						auto Allow = Data->GetDefaultQueryFilter()->GetCopy();
+						Allow->SetAreaCost(uint8(AreaId), 2.f);
+						auto Deny = Allow->GetCopy();
+						Deny->SetExcludedArea(uint8(AreaId));
+						FPathFindingQuery Restricted = Query;
+						Restricted.QueryFilter = Deny;
+						TestFalse(TEXT("Filter forbids crossing"), System->FindPathSync(Agent, Restricted).IsSuccessful());
+						Restricted.QueryFilter = Allow;
+						auto Weighted = System->FindPathSync(Agent, Restricted);
+						TestTrue(TEXT("Custom cost applies only to intersecting edge"), Weighted.IsSuccessful() &&
+							Weighted.Path->GetCost() > 900. && Weighted.Path->GetCost() < 950.);
+						TestEqual(TEXT("Queries reuse published graph"), CastChecked<AMaxNavigationData>(Data)->GetLinkRevision(), Revision);
+					}
+					Zone->DestroyComponent();
+					CastChecked<AMaxNavigationData>(Data)->RefreshGraph();
 					auto* FloorOwner = World->SpawnActor<AActor>();
 					auto* Floor = NewObject<UBoxComponent>(FloorOwner);
 					FloorOwner->SetRootComponent(Floor);

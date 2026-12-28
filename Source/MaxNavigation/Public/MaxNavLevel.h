@@ -181,12 +181,6 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Max Navigation")
 	TArray<FMaxNavTransition> Transitions;
 
-	/** A project may process explicitly typed gameplay paths on the game thread. */
-	virtual bool SearchSpecialPath(const FPathFindingQuery& Query, FPathFindingResult& Out)
-	{
-		return false;
-	}
-
 	/** Minimum data class required by the game. */
 	virtual UClass* PointBase() const
 	{

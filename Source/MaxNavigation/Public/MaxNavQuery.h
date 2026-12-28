@@ -12,6 +12,26 @@ struct MAXNAVIGATION_API FMaxNavPolicy
 	bool bAmbiguous = false;
 };
 
+/** Read-only endpoint preferences copied out of the level before worker queries. */
+class MAXNAVIGATION_API IMaxNavAnchors
+{
+public:
+	virtual ~IMaxNavAnchors() = default;
+
+	/** Collect the groups allowed at a position. Empty allows any group. */
+	virtual void GroupsAt(const FVector& Position, TSet<int32>& Out) const = 0;
+};
+
+/** Stable diagnostic data. A path stores its points only once, in FNavigationPath. */
+struct MAXNAVIGATION_API FMaxRouteInfo
+{
+	FName Source;
+	FName Destination;
+	FName Barrier;
+	int32 Visited = 0;
+	bool bDanger = false;
+};
+
 /** Requests and immediate results are game-thread objects. All locations are world-space feet in cm. */
 struct MAXNAVIGATION_API FMaxNavRequest
 {
@@ -24,6 +44,9 @@ struct MAXNAVIGATION_API FMaxNavRequest
 	const UObject* Owner = nullptr;
 	uint32 MoveId = 0;
 	FSharedConstNavQueryFilter Filter = nullptr;
+	FName Deferred;
+	TConstArrayView<FSphere> Hazards;
+	const TSet<int32>* DeniedLinks = nullptr;
 };
 
 /** A contiguous range of waypoints or polygons within one route, indexed by the returned path points. */
@@ -38,6 +61,8 @@ struct MAXNAVIGATION_API FMaxNavRouteSegment
 struct MAXNAVIGATION_API FMaxNavResult
 {
 	TArray<FNavPathPoint> Points;
+	TArray<double> CumulativeCosts;
+	FMaxRouteInfo Info;
 	double Cost = 0.;
 	bool bComplete = false;
 	bool bUsedRecast = false;

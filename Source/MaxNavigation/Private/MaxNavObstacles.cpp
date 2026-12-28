@@ -6,6 +6,7 @@
 #include "NavModifierComponent.h"
 #include "MaxNavProjectSettings.h"
 #include "NavAreas/NavArea_Null.h"
+#include "NavAreas/NavArea_Default.h"
 #include "NavAreas/NavArea_Obstacle.h"
 
 #include "MaxNavigationData.h"
@@ -80,7 +81,7 @@ void FMaxNavAreas::Refresh(AMaxNavigationData& Owner)
 	FMaxAreaMask Next;
 	Next.Radius = Owner.GetConfig().AgentRadius;
 	Next.Lift = GetDefault<UMaxNavProjectSettings>()->ProbeHeight;
-	auto Add = [&](const FBox& Bounds, UClass* Type, double Radius = 0.)
+	auto Add = [&](const FBox& Bounds, UClass* Type, double Radius = 0., FName Blocker = NAME_None)
 	{
 		if (!Bounds.IsValid || !Type || !Type->IsChildOf(UNavArea::StaticClass()))
 		{
@@ -88,10 +89,11 @@ void FMaxNavAreas::Refresh(AMaxNavigationData& Owner)
 		}
 		auto* Area = Type->GetDefaultObject<UNavArea>();
 		const bool bHard = Type->IsChildOf(UNavArea_Null::StaticClass());
-		if (bHard || Area->DefaultCost > 1.f || Area->GetFixedAreaEnteringCost() > 0.f)
+		if (bHard || Type != UNavArea_Default::StaticClass())
 		{
+			Next.bHasWeightedAreas |= !bHard;
 			Next.Regions.Add({Bounds, Radius * Radius, FMath::Max(0.f, Area->DefaultCost - 1.f),
-			                  FMath::Max(0.f, Area->GetFixedAreaEnteringCost()), bHard});
+			                  FMath::Max(0.f, Area->GetFixedAreaEnteringCost()), bHard, Owner.GetAreaID(Type), Area->GetAreaFlags(), Blocker});
 		}
 	};
 	// Same-frame exclusions precede the deferred octree update. Avoid counting an obstacle twice.
@@ -103,7 +105,7 @@ void FMaxNavAreas::Refresh(AMaxNavigationData& Owner)
 		if (Shape->CanEverAffectNavigation() && Shape->bDynamicObstacle)
 		{
 			const auto* Sphere = Cast<USphereComponent>(Shape);
-			Add(Shape->Bounds.GetBox(), Shape->GetDesiredAreaClass().Get(), Sphere ? Sphere->GetScaledSphereRadius() : 0.);
+			Add(Shape->Bounds.GetBox(), Shape->GetDesiredAreaClass().Get(), Sphere ? Sphere->GetScaledSphereRadius() : 0., GetFNameSafe(Shape->GetOwner()));
 		}
 	}
 	if (auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Owner.GetWorld()))
@@ -166,7 +168,32 @@ bool FMaxNavAreas::Test(FVector A, FVector B, bool bLeaving, double* Penalty) co
 	return Mask.Test(A, B, bLeaving, Penalty);
 }
 
-bool FMaxAreaMask::Test(FVector A, FVector B, bool bLeaving, double* Penalty) const
+FMaxTraversalCosts::FMaxTraversalCosts(const FSharedConstNavQueryFilter& Filter)
+{
+	if (Filter && Filter->GetImplementation())
+	{
+		Filter->GetAllAreaCosts(Travel, Entry, UE_ARRAY_COUNT(Travel));
+		Include = Filter->GetIncludeFlags();
+		Exclude = Filter->GetExcludeFlags();
+		Active = true;
+	}
+}
+
+bool FMaxTraversalCosts::Apply(int32 Id, uint16 Flags, double& Multiplier, double& Fixed) const
+{
+	if (Active && Id >= 0 && Id < 64)
+	{
+		if ((Flags & Exclude) || (Flags && !(Flags & Include)) || Travel[Id] >= TNumericLimits<float>::Max() || !FMath::IsFinite(Travel[Id]))
+		{
+			return false;
+		}
+		Multiplier = FMath::Max(0.f, Travel[Id] - 1.f);
+		Fixed = FMath::Max(0.f, Entry[Id]);
+	}
+	return true;
+}
+
+bool FMaxAreaMask::Test(FVector A, FVector B, bool bLeaving, double* Penalty, const FMaxTraversalCosts* Filter, FName* Blocker) const
 {
 	A.Z += Lift;
 	B.Z += Lift;
@@ -181,17 +208,23 @@ bool FMaxAreaMask::Test(FVector A, FVector B, bool bLeaving, double* Penalty) co
 		{
 			continue;
 		}
-		if (Area.bHard)
+		double Multiplier = Area.Cost;
+		double Fixed = Area.Entry;
+		if (Area.bHard || (Filter && !Filter->Apply(Area.AreaId, Area.Flags, Multiplier, Fixed)))
 		{
 			if (bLeaving && Inside && !EndsInside && FVector::DotProduct(A - Origin, B - A) >= 0.)
 			{
 				continue;
 			}
+			if (Blocker)
+			{
+				*Blocker = Area.Blocker;
+			}
 			return true;
 		}
 		if (Penalty)
 		{
-			*Penalty += FVector::Distance(A, B) * Area.Cost + Area.Entry;
+			*Penalty += FVector::Distance(A, B) * Multiplier + (Inside ? 0. : Fixed);
 		}
 	}
 	return false;

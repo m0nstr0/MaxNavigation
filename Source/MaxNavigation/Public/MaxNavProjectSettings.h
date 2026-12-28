@@ -19,6 +19,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Routing")
 	EMaxRoutePriority Priority = EMaxRoutePriority::WaypointsFirst;
 
+	/** Optional native provider for participating profiles. Blank keeps AMaxNavigationData. */
+	UPROPERTY(EditAnywhere, Config, Category = "Classes")
+	TSoftClassPtr<class AMaxNavigationData> NavigationDataClass;
+
 	/** Optional project-specific level metadata, used on first authoring. */
 	UPROPERTY(EditAnywhere, Config, Category = "Classes")
 	TSoftClassPtr<UMaxNavigationSourceData> SourceClass;

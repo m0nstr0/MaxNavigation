@@ -27,3 +27,7 @@ Run Max.Navigation in Automation. Press P for Navigation. Use max.Nav.ErrorsOnly
 Select MaxNavigation in Gameplay Debugger and record Visual Logger with -EnableAILogging. Capture -trace=default,MaxNavigation -tracefile=run.utrace. Match world, agent and logical move across channels. For a standalone Insights build, install the plugin and dependencies in a source engine and enable the MaxNavigationInsights module for UnrealInsights before building that program. An installed viewer must load a matching program module to show the custom track.
 
 Run `doxygen Docs/Doxyfile` in this directory, or `python Docs/render.py` for a dependency-free HTML header reference. Open Docs/html/index.html.
+
+## Project extensions
+
+The level owns editable points and links. UE can replace the navigation actor without losing the source. Each active agent profile queries a published graph on AMaxNavigationData. Set NavigationDataClass and SourceClass in the plugin settings to specialize the provider and the level records. Override BuildAnchorRules to publish immutable group data. Do not access actors from worker queries. Use a UNavigationQueryFilter for area costs and exclusions and the standard UPathFollowingComponent for movement. Check game-thread-only collision probes and owner-specific Smart Link permissions separately when using async requests.
