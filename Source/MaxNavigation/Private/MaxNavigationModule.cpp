@@ -43,6 +43,7 @@ public:
 };
 #endif
 
+#include "MaxNavDisplay.h"
 #include "Debug/DebugDrawService.h"
 #include "Engine/Canvas.h"
 #include "EngineUtils.h"
@@ -64,16 +65,11 @@ void DrawNavigation(UCanvas* Canvas, APlayerController* PC)
 {
 	const auto* View = Canvas ? Canvas->SceneView : nullptr;
 	auto* World = View && View->Family && View->Family->Scene ? View->Family->Scene->GetWorld() : nullptr;
-	const auto* WS = World ? Cast<AMaxNavWorldSettings>(World->GetWorldSettings()) : nullptr;
-	if (!WS)
+	if (!World || !World->IsGameWorld())
 	{
 		return;
 	}
-	const auto* Config = GetDefault<UMaxNavProjectSettings>();
 	const FVector Eye = View->ViewLocation;
-	const FVector Lift(0, 0, 12);
-	const float Floor = NavFloor.GetValueOnGameThread();
-	const auto* Areas = World->GetSubsystem<UMaxNavObstacleSubsystem>();
 	auto Project = [&](FVector V, FVector2D& Pixel)
 	{
 		if (FVector::DotProduct(V - Eye, View->GetViewDirection()) <= 0.)
@@ -100,6 +96,22 @@ void DrawNavigation(UCanvas* Canvas, APlayerController* PC)
 			}
 		}
 	};
+	MaxNavDisplay::Visit(*World, Eye, Line);
+}
+} // namespace
+
+void MaxNavDisplay::Visit(UWorld& Context, FVector Eye, FLine Line)
+{
+	auto* World = &Context;
+	const auto* WS = Cast<AMaxNavWorldSettings>(World->GetWorldSettings());
+	if (!WS)
+	{
+		return;
+	}
+	const auto* Config = GetDefault<UMaxNavProjectSettings>();
+	const FVector Lift(0, 0, 12);
+	const float Floor = NavFloor.GetValueOnGameThread();
+	const auto* Areas = World->GetSubsystem<UMaxNavObstacleSubsystem>();
 	auto Box = [&](const FBox& Bounds, FLinearColor Color)
 	{
 		if (!Bounds.IsValid || (Config->DrawDistance > 0 && Bounds.ComputeSquaredDistanceToPoint(Eye) > FMath::Square(Config->DrawDistance)) ||
@@ -195,7 +207,6 @@ void DrawNavigation(UCanvas* Canvas, APlayerController* PC)
 		}
 	}
 }
-} // namespace
 
 class FMaxNavigationPluginModule final : public IModuleInterface
 {

@@ -67,15 +67,27 @@ TSharedRef<SWidget> FMaxNavMode::Panel()
 		Owner->SetWidgetMode(UE::Widget::WM_Translate);
 	};
 	const FText RebuildTip = LOCTEXT("Replace", "Replace all affected connections, including manual links. Ctrl+Z undoes the operation.");
-	return SNew(SVerticalBox) + SVerticalBox::Slot().AutoHeight()[Button(LOCTEXT("BuildPortals", "Rebuild surface handoffs"), LOCTEXT("Portals", "Project floor points onto the current Recast mesh and retain manual rules."), [this]()
-	                                                                     {
-                const FScopedTransaction Undo(LOCTEXT("PortalEdit","Update surface handoffs"));
-                auto* WorldSettings=UMaxNavEditorTools::Level();
-                const int32 Count=WorldSettings ? FMaxNavRoutePlanner::BuildTransitions(*WorldSettings) : INDEX_NONE;
-                Status=Count<0 ? LOCTEXT("NoMesh","Build Recast coverage first.") : FText::Format(LOCTEXT("PortalCount","{0} automatic transitions"),Count); })] +
+	auto BuildTransitions = [this]()
+	{
+		const FScopedTransaction Undo(LOCTEXT("PortalEdit", "Update surface handoffs"));
+		auto* WorldSettings = UMaxNavEditorTools::Level();
+		const int32 Count = WorldSettings ? FMaxNavRoutePlanner::BuildTransitions(*WorldSettings) : INDEX_NONE;
+		Status = Count < 0 ? LOCTEXT("NoMesh", "Build Recast coverage first.")
+		                   : FText::Format(LOCTEXT("PortalCount", "{0} automatic transitions"), Count);
+	};
+	auto CreateTarget = [this]()
+	{
+		Status = UMaxNavEditorTools::CreateNamedTarget()
+		             ? LOCTEXT("CreatedTarget", "Waypoint created.")
+		             : LOCTEXT("TargetError", "Choose an anonymous point with a unique name and a compatible waypoint class.");
+	};
+	return SNew(SVerticalBox) +
 	       SVerticalBox::Slot().AutoHeight()
-	           [Button(LOCTEXT("MakeTarget", "Create named waypoint"), LOCTEXT("MakeTargetHelp", "Use the project waypoint class. The selected point keeps its address and connections."), [this]()
-	                   { Status = UMaxNavEditorTools::CreateNamedTarget() ? LOCTEXT("CreatedTarget", "Waypoint created.") : LOCTEXT("TargetError", "Choose an anonymous point with a unique name and a compatible waypoint class."); })] +
+	           [Button(LOCTEXT("BuildPortals", "Rebuild surface handoffs"),
+	                   LOCTEXT("Portals", "Project floor points onto the current Recast mesh and retain manual rules."), BuildTransitions)] +
+	       SVerticalBox::Slot().AutoHeight()
+	           [Button(LOCTEXT("MakeTarget", "Create named waypoint"),
+	                   LOCTEXT("MakeTargetHelp", "Use the project waypoint class. The selected point keeps its address and connections."), CreateTarget)] +
 	       SVerticalBox::Slot().AutoHeight().Padding(4)
 	           [SNew(SClassPropertyEntryBox)
 	                .MetaClass(UMaxNavEditorTools::Level() ? UMaxNavEditorTools::Level()->PointBase() : UMaxNavPointBase::StaticClass())

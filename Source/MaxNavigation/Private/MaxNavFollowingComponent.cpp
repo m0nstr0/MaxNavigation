@@ -22,6 +22,10 @@ FVector UMaxNavAvoidanceStrategy::Steer_Implementation(APawn* Agent, const FMaxA
 		}
 		const FVector Delta = Pawn->GetNavAgentLocation() - Input.Feet;
 		const double Ahead = FVector::DotProduct(Direction, Delta);
+		if (Agent && FMath::Abs(Delta.Z) > Agent->GetSimpleCollisionHalfHeight() + Pawn->GetSimpleCollisionHalfHeight())
+		{
+			continue;
+		}
 		if (Ahead > 0. && Ahead < Input.Radius * 4. && (Delta - Direction * Ahead).Size2D() < Input.Radius * 2.)
 		{
 			Choice += FVector::CrossProduct(FVector::UpVector, Direction) * Input.Desired.Size2D() * .65;
@@ -79,7 +83,10 @@ void UMaxNavFollowingComponent::TickComponent(float DeltaTime, ELevelTick TickTy
 {
 	// A path can outlive a streamed proxy. Never turn a missing smart jump into a straight segment.
 	const auto CurrentPath = GetPath();
-	if (CurrentPath && GetStatus() == EPathFollowingStatus::Moving)
+	// A traversal can pause path following while the game drives the link.
+	// Keep validating its ID until the owner resumes or cancels this move.
+	const auto State = GetStatus();
+	if (CurrentPath && (State == EPathFollowingStatus::Moving || State == EPathFollowingStatus::Paused))
 	{
 		const auto& Points = CurrentPath->GetPathPoints();
 		const int32 Start = int32(GetCurrentPathIndex());

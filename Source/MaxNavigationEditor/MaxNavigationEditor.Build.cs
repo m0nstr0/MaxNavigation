@@ -6,6 +6,6 @@ public class MaxNavigationEditor : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "MaxNavigation", "UnrealEd" });
-        PrivateDependencyModuleNames.AddRange(new[] { "Slate", "SlateCore", "InputCore", "ApplicationCore", "EditorFramework", "ToolMenus", "LevelEditor", "PropertyEditor", "Settings", "NavigationSystem" });
+        PrivateDependencyModuleNames.AddRange(new[] { "Slate", "SlateCore", "InputCore", "ApplicationCore", "EditorFramework", "ToolMenus", "LevelEditor", "PropertyEditor", "Settings", "Kismet", "BlueprintGraph", "NavigationSystem" });
     }
 }

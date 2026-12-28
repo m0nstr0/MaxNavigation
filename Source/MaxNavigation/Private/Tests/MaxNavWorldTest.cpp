@@ -1,4 +1,6 @@
 #include "MaxNavAsync.h"
+#include "MaxNavFollowingComponent.h"
+#include "GameFramework/Character.h"
 #include "MaxNavObstacles.h"
 #include "MaxNavQuery.h"
 #include "Engine/World.h"
@@ -25,6 +27,23 @@ bool FMaxNavigationWorldTest::RunTest(const FString& Params)
 	{
 		World->DestroyWorld(false);
 		return false;
+	}
+	// Two stacked landings can have the same projected traffic. Only a
+	// neighbour whose vertical extent overlaps this pawn should steer it.
+	auto* Agent = World->SpawnActor<ACharacter>(FVector(0., 1000., 100.), FRotator::ZeroRotator);
+	auto* Other = World->SpawnActor<ACharacter>(FVector(100., 1000., 100.), FRotator::ZeroRotator);
+	if (TestNotNull(TEXT("Moving pawn"), Agent) && TestNotNull(TEXT("Neighbour"), Other))
+	{
+		auto* Strategy = NewObject<UMaxNavAvoidanceStrategy>();
+		FMaxAvoidanceContext Context;
+		Context.Feet = Agent->GetNavAgentLocation();
+		Context.Desired = FVector(350., 0., 0.);
+		Context.Radius = Agent->GetSimpleCollisionRadius();
+		Context.Neighbours.Add(Other);
+		const FVector Diverted = Strategy->Steer(Agent, Context);
+		TestTrue(TEXT("Pass on the right without gaining speed"), Diverted.Y > 0. && Diverted.Size() < 350.01);
+		Other->AddActorWorldOffset(FVector(0., 0., 400.));
+		TestTrue(TEXT("No conflict across floors"), Strategy->Steer(Agent, Context).Equals(Context.Desired));
 	}
 	auto Make = [Level](int32 X)
 	{

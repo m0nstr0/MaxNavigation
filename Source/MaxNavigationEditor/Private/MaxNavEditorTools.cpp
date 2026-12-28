@@ -54,8 +54,11 @@ void UMaxNavEditorTools::Shutdown()
 
 void UMaxNavEditorTools::RegisterMenus()
 {
-	UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools")->FindOrAddSection("MaxNavigation").AddMenuEntry("MaxNavigation", LOCTEXT("Name", "Max Navigation"), LOCTEXT("Hint", "Edit the level navigation graph"), FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.NavMeshBoundsVolume"), FUIAction(FExecuteAction::CreateStatic(&UMaxNavEditorTools::OpenMode), FCanExecuteAction::CreateLambda([]()
-	                                                                                                                                                                                                                                                                                                                                                                                                         { return Level() != nullptr; })));
+	auto& Section = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools")->FindOrAddSection("MaxNavigation");
+	const auto CanOpen = FCanExecuteAction::CreateLambda([]() { return Level() != nullptr; });
+	const FUIAction Action(FExecuteAction::CreateStatic(&UMaxNavEditorTools::OpenMode), CanOpen);
+	Section.AddMenuEntry("MaxNavigation", LOCTEXT("Name", "Max Navigation"), LOCTEXT("Hint", "Edit the level navigation graph"),
+	                     FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.NavMeshBoundsVolume"), Action);
 }
 
 AMaxNavWorldSettings* UMaxNavEditorTools::Level()
