@@ -24,7 +24,7 @@ namespace
 class FWaypointQuery final : public FMaxGraphQueryFilter
 {
 public:
-	FWaypointQuery(const FMaxNavGraph& Graph, const FMaxNavRequest& Request, UWorld* Scene, const FMaxNavAreaData& Data)
+	FWaypointQuery(const FMaxNavGraph& Graph, const FMaxNavRequest& Request, UWorld* Scene, const FMaxNavTraversalData& Data)
 		: FMaxGraphQueryFilter(Data, Request.Filter), View(Graph), Q(Request), World(Scene), Lift(0, 0, Graph.Lift)
 	{
 	}
@@ -67,23 +67,24 @@ public:
 		{
 			return false;
 		}
-		const FIntPoint Key(View.Index(From), View.Index(To));
-		if (!View.bHasLinks)
-		{
-			return !Blocked(A, B, false, &Best, Barrier, RECAST_DEFAULT_AREA, 0, false, Key);
-		}
+		const int32 Target = View.Index(To);
 		for (const auto& Edge : View.Edges(From))
 		{
-			if (Edge.To != View.Index(To) || (Edge.Link >= 0 && Q.DeniedLinks && Q.DeniedLinks->Contains(Edge.Link)))
+			if (Edge.To != Target || (Edge.Link >= 0 && Q.DeniedLinks && Q.DeniedLinks->Contains(Edge.Link)))
 			{
 				continue;
 			}
-			double Cost;
+			const auto& Segment = View.Segments[Edge.Segment];
 			const bool bLink = Edge.AreaId != INDEX_NONE;
-			if (!Blocked(A, B, false, &Cost, Barrier, bLink ? Edge.AreaId : RECAST_DEFAULT_AREA, Edge.Flags, bLink, Key) && Cost < Best)
+			double Cost;
+			if (!BlockedEdge(Edge.Segment, Target == Segment.A, Segment.Length, Cost, Barrier, bLink ? Edge.AreaId : RECAST_DEFAULT_AREA, Edge.Flags, bLink) && Cost < Best)
 			{
 				Best = Cost;
 				Link = Edge.Link;
+			}
+			if (!View.bHasLinks)
+			{
+				break;
 			}
 		}
 		return Best < TNumericLimits<double>::Max();
@@ -95,6 +96,11 @@ public:
 		FName Barrier;
 		if (!Evaluate(From, To, LastCost, Link, &Barrier))
 		{
+			if (!bFlood)
+			{
+				RejectedBounds += View.Positions[View.Index(From)];
+				RejectedBounds += View.Positions[View.Index(To)];
+			}
 			if (!bFlood && GetHeuristicCost(From, Goal) < Nearest)
 			{
 				Nearest = GetHeuristicCost(From, Goal);
@@ -132,15 +138,16 @@ public:
 	mutable double Nearest = TNumericLimits<double>::Max();
 	mutable int32 StoppedAt = INDEX_NONE;
 	mutable FName Reason;
+	mutable FBox RejectedBounds{ForceInit};
 
 	/** Geometry is probed on the game thread only. Both paths use the same area and hazard masks. */
-	bool Clear(FVector A, FVector B, bool Leaving = false) const
+	bool Clear(FVector A, FVector B, bool Leaving = false, double* Cost = nullptr) const
 	{
 		if (A.Equals(B, 1.))
 		{
 			return true;
 		}
-		if ((Veto && (*Veto)(A, B, Leaving)) || Blocked(A, B, Leaving))
+		if ((Veto && (*Veto)(A, B, Leaving)) || Blocked(A, B, Leaving, Cost))
 		{
 			return false;
 		}
@@ -226,7 +233,7 @@ public:
 };
 }
 
-TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas) const
+TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas) const
 {
 	FWaypointQuery Visit(*this, Q, World, Areas);
 	TBitArray<> Out(false, Positions.Num());
@@ -246,7 +253,7 @@ TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, cons
 	return Out;
 }
 
-FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto) const
+FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto) const
 {
 	FMaxNavResult Result;
 	FWaypointQuery Visit(*this, Q, World, Areas);
@@ -283,6 +290,10 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 			return {};
 		}
 		Result.bComplete = !Path.IsEmpty() && Path.Last() == Visit.Goal;
+		if (!Result.bComplete)
+		{
+			Result.Info.RejectedBounds = Visit.RejectedBounds;
+		}
 		if (!Result.bComplete && Visit.StoppedAt != INDEX_NONE)
 		{
 			// For a blocked door prefer the reachable approach to the rejected edge over a point behind a wall.
@@ -360,15 +371,17 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 	}
 
 	// Shorten only endpoint connectors. Never cut through a directed portal or a penalized leg.
-	if (Rules && Result.bComplete && Q.Hazards.IsEmpty() && !bHasLinks && !Areas.bWeighted)
+	if (Rules && Result.bComplete && Q.Hazards.IsEmpty() && !bHasLinks)
 	{
 		auto Trim = [&](int32 I)
 		{
 			const FVector From = Result.Points[I - 1].Location;
 			const FVector To = Result.Points[I + 1].Location;
-			if (FMath::Abs(To.Z - From.Z) <= FlatTolerance && Visit.Clear(From, To))
+			double DirectCost = 0.;
+			const double OriginalCost = Result.CumulativeCosts[I + 1] - Result.CumulativeCosts[I - 1];
+			if (FMath::Abs(To.Z - From.Z) <= FlatTolerance && Visit.Clear(From, To, false, &DirectCost) && DirectCost <= OriginalCost)
 			{
-				const double Saved = Result.CumulativeCosts[I + 1] - Result.CumulativeCosts[I - 1] - FVector::Distance(From, To);
+				const double Saved = OriginalCost - DirectCost;
 				Result.Points.RemoveAt(I);
 				Result.CumulativeCosts.RemoveAt(I);
 				for (int32 J = I; J < Result.Points.Num(); ++J)

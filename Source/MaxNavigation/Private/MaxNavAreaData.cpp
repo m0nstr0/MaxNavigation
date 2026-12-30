@@ -5,7 +5,9 @@
 #include "NavAreas/NavArea_Null.h"
 #include "NavigationOctree.h"
 #include "NavigationSystem.h"
-#include "NavMesh/RecastQueryFilter.h"
+#include "MaxNavGraph.h"
+#include "Algo/AnyOf.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 namespace
 {
@@ -45,8 +47,9 @@ FAreaNavModifier WorldArea(const FAreaNavModifier& Shape, const FTransform& Tran
 }
 }
 
-void FMaxNavAreaData::Gather(AMaxNavigationData& Data, const FBox& Bounds, const FMaxNavAreaData* Old, TConstArrayView<FVector> Points)
+void FMaxNavTraversalData::Gather(AMaxNavigationData& Data, const FBox& Bounds, TConstArrayView<FBox> Dirty, const FMaxNavTraversalData* Old, TArray<FBox>& Changes)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_GatherAreas);
 	check(IsInGameThread());
 	Radius = Data.GetConfig().AgentRadius;
 	Lift = GetDefault<UMaxNavProjectSettings>()->ProbeHeight;
@@ -54,30 +57,15 @@ void FMaxNavAreaData::Gather(AMaxNavigationData& Data, const FBox& Bounds, const
 	DefaultFilter = Data.GetDefaultQueryFilter();
 	if (Old)
 	{
-		// Only entries computed by prior searches exist. A publication never scans all graph edges.
-		if (Old->Radius == Radius && Old->Lift == Lift && !Old->bWeighted)
+		for (const auto& Area : Old->Areas)
 		{
-			const FVector Offset(0., 0., Lift);
-			const FBox Expanded = Bounds.ExpandBy(FVector(Radius, Radius, 0.));
-			FReadScopeLock Guard(Old->CacheLock);
-			for (const auto& Pair : Old->Contacts)
+			if (Algo::AnyOf(Dirty, [&](const FBox& Box) { return Box.Intersect(Area.SourceBounds); }))
 			{
-				const FVector A = Points[Pair.Key.X] + Offset;
-				const FVector B = Points[Pair.Key.Y] + Offset;
-				if (!Expanded.Intersect(FBox(A.ComponentMin(B), A.ComponentMax(B))))
-				{
-					Contacts.Add(Pair.Key, Pair.Value);
-				}
+				Changes.Add(Area.Shape.GetBounds());
 			}
-		}
-		for (int32 I = 0; I < Old->Bindings.Num(); ++I)
-		{
-			const FBinding& Binding = Old->Bindings[I];
-			if (!Bounds.Intersect(Binding.SourceBounds))
+			else
 			{
-				Areas.Add(Old->Areas[I]);
-				Bindings.Add(Binding);
-				bWeighted |= !Binding.bHard || Binding.Replace != INDEX_NONE;
+				Areas.Add(Area);
 			}
 		}
 	}
@@ -90,9 +78,27 @@ void FMaxNavAreaData::Gather(AMaxNavigationData& Data, const FBox& Bounds, const
 	TArray<FNavigationOctreeElement> Elements;
 	FNavigationOctreeFilter Selection;
 	Selection.bIncludeAreas = true;
-	System->FindElementsInNavOctree(Bounds, Selection, Elements);
+	if (Old)
+	{
+		for (const FBox& Box : Dirty)
+		{
+			System->FindElementsInNavOctree(Box, Selection, Elements);
+		}
+	}
+	else
+	{
+		System->FindElementsInNavOctree(Bounds, Selection, Elements);
+	}
+	TSet<const void*> Seen;
 	for (const auto& Element : Elements)
 	{
+		// Disjoint updates can still reference a single compound or instanced source.
+		bool bDuplicate = false;
+		Seen.Add(&Element.Data.Get(), &bDuplicate);
+		if (bDuplicate)
+		{
+			continue;
+		}
 		const FBox Source = Element.Bounds.GetBox();
 		const FName Owner = GetFNameSafe(Element.GetSourceElement()->GetWeakUObject().Get());
 		const auto Modifiers = Element.GetModifierForAgent(&Data.GetConfig());
@@ -123,63 +129,47 @@ void FMaxNavAreaData::Gather(AMaxNavigationData& Data, const FBox& Bounds, const
 			{
 				continue;
 			}
-			const FBinding Binding{Source, Owner, Id, OldId, Type->GetDefaultObject<UNavArea>()->GetAreaFlags(), Hard};
+			const uint16 Flags = Type->GetDefaultObject<UNavArea>()->GetAreaFlags();
+			auto Add = [&](const FAreaNavModifier& Geometry)
+			{
+				Areas.Add({Geometry, Source, Owner, Id, OldId, Flags, Hard});
+				if (Old)
+				{
+					Changes.Add(Geometry.GetBounds());
+				}
+			};
 			if (Instances.Num())
 			{
 				for (const auto& Transform : Instances)
 				{
-					Areas.Add(WorldArea(Shape, Transform));
-					Bindings.Add(Binding);
+					Add(WorldArea(Shape, Transform));
 				}
 			}
 			else if (Shape.GetShapeType() != ENavigationShapeType::InstancedConvex)
 			{
-				Areas.Add(Shape);
-				Bindings.Add(Binding);
+				Add(Shape);
 			}
-			bWeighted |= !Hard || Replace != nullptr;
 		}
 	}
+
+	// Use the same order after a regional refresh as after a full build. Preserve authored
+	// order within a source. Conditional replacements run after the ordinary areas.
+	Areas.StableSort([](const FMaxNavAreaData& A, const FMaxNavAreaData& B)
+	{
+		if ((A.Replace == INDEX_NONE) != (B.Replace == INDEX_NONE))
+		{
+			return A.Replace == INDEX_NONE;
+		}
+		return A.Owner.LexicalLess(B.Owner);
+	});
 }
 
-bool FMaxNavAreaData::CrossesObstacle(FIntPoint Edge, FVector A, FVector B, FName* Owner) const
-{
-	{
-		FReadScopeLock Guard(CacheLock);
-		if (const auto* Cached = Contacts.Find(Edge))
-		{
-			if (Owner)
-			{
-				*Owner = Cached->Owner;
-			}
-			return Cached->bBlocked;
-		}
-	}
-	FContact Contact{NAME_None, false};
-	for (int32 I = 0; I < Areas.Num(); ++I)
-	{
-		double Enter, Exit;
-		if (Clip(I, A, B, Enter, Exit))
-		{
-			Contact = {Bindings[I].Owner, true};
-			break;
-		}
-	}
-	if (Owner)
-	{
-		*Owner = Contact.Owner;
-	}
-	FWriteScopeLock Guard(CacheLock);
-	Contacts.Add(Edge, Contact);
-	return Contact.bBlocked;
-}
-
-bool FMaxNavAreaData::Clip(int32 Index, FVector A, FVector B, double& Entry, double& Exit) const
+bool FMaxNavAreaData::Clip(FVector A, FVector B, double Radius, double& Entry, double& Exit) const
 {
 	Entry = 0.;
 	Exit = 1.;
 	const FVector D = B - A;
-	const auto& Area = Areas[Index];
+	const auto& Area = Shape;
 	const FBox& Box = Area.GetBounds();
 	if (!FBox(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(FVector(Radius, Radius, 0.)).Intersect(Box))
 	{
@@ -273,7 +263,216 @@ bool FMaxNavAreaData::Clip(int32 Index, FVector A, FVector B, double& Entry, dou
 	}
 }
 
-FMaxGraphQueryFilter::FMaxGraphQueryFilter(const FMaxNavAreaData& Data, const FSharedConstNavQueryFilter& Custom)
+namespace
+{
+/** Intersections in direction of traversal. Transient connectors use the same clipping rules. */
+struct FOverlapSpan
+{
+	double First;
+	double Last;
+	const FMaxNavAreaData* Area;
+};
+
+using FOverlaps = TArray<FOverlapSpan, TInlineAllocator<4>>;
+
+/** Resolve overlaps and replacement rules independently of the path owner's query filter. */
+void ResolveIntervals(const FOverlaps& Spans, int32 Base, FMaxIntervals& Out)
+{
+	if (!Spans.Num())
+	{
+		return;
+	}
+	TArray<double, TInlineAllocator<8>> Cuts;
+	for (const FOverlapSpan& S : Spans)
+	{
+		// Preserve even a tangential contact with an unconditional wall.
+		if (S.Area->bHard && S.Area->Replace == INDEX_NONE)
+		{
+			Out.Add({S.First, S.Last, INDEX_NONE, 0, S.Area->Owner});
+			return;
+		}
+		Cuts.Add(S.First);
+		Cuts.Add(S.Last);
+	}
+	Cuts.Sort();
+	for (int32 K = 1; K < Cuts.Num(); ++K)
+	{
+		const double Start = Cuts[K - 1];
+		const double End = Cuts[K];
+		if (End <= Start)
+		{
+			continue;
+		}
+		const FMaxNavAreaData* Winner = nullptr;
+		int32 Id = Base;
+		for (const auto& S : Spans)
+		{
+			if (S.First <= Start && S.Last >= End && (S.Area->Replace == INDEX_NONE || S.Area->Replace == Id))
+			{
+				Winner = S.Area;
+				Id = Winner->bHard ? INDEX_NONE : Winner->Id;
+			}
+		}
+		if (Winner)
+		{
+			if (Out.Num() && Out.Last().Id == Id && Out.Last().Flags == Winner->Flags && Out.Last().Owner == Winner->Owner && Out.Last().End == Start)
+			{
+				Out.Last().End = End;
+			}
+			else
+			{
+				Out.Add({Start, End, Id, Winner->Flags, Winner->Owner});
+			}
+		}
+	}
+}
+
+/** Keep the original escape exception on the first connector only. */
+void CollectOverlaps(const FMaxNavTraversalData& Data, FVector A, FVector B, bool bLeaving, FOverlaps& Out)
+{
+	A.Z += Data.Lift;
+	B.Z += Data.Lift;
+	for (const auto& Area : Data.Areas)
+	{
+		double First, Last;
+		if (!Area.Clip(A, B, Data.Radius, First, Last))
+		{
+			continue;
+		}
+		if (bLeaving && First == 0. && Last < 1. && (A - Area.Shape.GetBounds().GetCenter()).Dot(B - A) >= 0.)
+		{
+			continue;
+		}
+		Out.Add({First, Last, &Area});
+	}
+}
+}
+
+void FMaxNavTraversalData::Compile(const FMaxNavGraph& Graph, const FMaxNavTraversalData* Old, TConstArrayView<FBox> Changes)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_CompileIntervals);
+	const int32 Count = FMath::DivideAndRoundUp(Graph.Segments.Num(), PageSize);
+	TSet<int32> Dirty;
+	if (Old && Old->Pages.Num() == Count && Old->Radius == Radius && Old->Lift == Lift)
+	{
+		Pages = Old->Pages;
+		for (const FBox& Box : Changes)
+		{
+			Graph.CollectSegments(FootBounds(Box), Dirty);
+		}
+	}
+	else
+	{
+		Pages.Reset();
+		Pages.SetNum(Count);
+		for (const FMaxNavAreaData& Area : Areas)
+		{
+			Graph.CollectSegments(FootBounds(Area.Shape.GetBounds()), Dirty);
+		}
+	}
+
+	// Copy a sparse page at most once and only if its resolved contents actually change.
+	TMap<int32, TSharedPtr<FPage>> Updates;
+	for (int32 Id : Dirty)
+	{
+		const auto& S = Graph.Segments[Id];
+		FOverlaps Overlaps;
+		CollectOverlaps(*this, Graph.Positions[S.A], Graph.Positions[S.B], false, Overlaps);
+		const int32 Page = Id / PageSize;
+		const FPage* Previous = Pages[Page].Get();
+		auto Writable = [&]() -> FPage&
+		{
+			auto& Copy = Updates.FindOrAdd(Page);
+			if (!Copy)
+			{
+				Copy = Previous ? MakeShared<FPage>(*Previous) : MakeShared<FPage>();
+			}
+			return *Copy;
+		};
+
+		FMaxIntervals Standard;
+		ResolveIntervals(Overlaps, RECAST_DEFAULT_AREA, Standard);
+		const auto* Was = Previous ? Previous->Default.Find(Id) : nullptr;
+		if (Was ? *Was != Standard : Standard.Num() > 0)
+		{
+			if (Standard.IsEmpty())
+			{
+				Writable().Default.Remove(Id);
+			}
+			else
+			{
+				Writable().Default.Add(Id, Standard);
+			}
+		}
+		if (!Graph.bHasLinks)
+		{
+			continue;
+		}
+
+		// Parallel links with distinct base areas can resolve the same Replace modifier differently.
+		const bool bConditional = Overlaps.ContainsByPredicate([](const FOverlapSpan& Span) { return Span.Area->Replace != INDEX_NONE; });
+		if (!bConditional && (!Previous || Previous->Replacements.IsEmpty()))
+		{
+			continue;
+		}
+		TArray<int32, TInlineAllocator<2>> Bases;
+		for (int32 Node : {S.A, S.B})
+		{
+			for (const auto& Edge : Graph.Outgoing[Node])
+			{
+				if (Edge.Segment == Id && Edge.AreaId != INDEX_NONE && Edge.AreaId != RECAST_DEFAULT_AREA)
+				{
+					Bases.AddUnique(Edge.AreaId);
+				}
+			}
+		}
+		for (int32 Base : Bases)
+		{
+			const FIntPoint Key(Id, Base);
+			FMaxIntervals Alternative;
+			if (bConditional)
+			{
+				ResolveIntervals(Overlaps, Base, Alternative);
+			}
+			const auto* Prior = Previous ? Previous->Replacements.Find(Key) : nullptr;
+			if (!bConditional || Alternative == Standard)
+			{
+				if (Prior)
+				{
+					Writable().Replacements.Remove(Key);
+				}
+			}
+			else if (!Prior || *Prior != Alternative)
+			{
+				Writable().Replacements.Add(Key, MoveTemp(Alternative));
+			}
+		}
+	}
+	for (auto& Pair : Updates)
+	{
+		Pages[Pair.Key] = Pair.Value->Default.IsEmpty() && Pair.Value->Replacements.IsEmpty() ? nullptr : Pair.Value;
+	}
+}
+
+const FMaxIntervals* FMaxNavTraversalData::Find(int32 Segment, int32 Base) const
+{
+	const int32 Index = Segment / PageSize;
+	if (Pages.IsValidIndex(Index) && Pages[Index])
+	{
+		const FPage& Page = *Pages[Index];
+		if (Base != RECAST_DEFAULT_AREA)
+		{
+			if (const auto* Alternate = Page.Replacements.Find(FIntPoint(Segment, Base)))
+			{
+				return Alternate;
+			}
+		}
+		return Page.Default.Find(Segment);
+	}
+	return nullptr;
+}
+
+FMaxGraphQueryFilter::FMaxGraphQueryFilter(const FMaxNavTraversalData& Data, const FSharedConstNavQueryFilter& Custom)
 	: Areas(Data), Filter(Custom ? Custom.Get() : Data.DefaultFilter.Get())
 {
 	if (!Filter || !Filter->GetImplementation())
@@ -281,140 +480,78 @@ FMaxGraphQueryFilter::FMaxGraphQueryFilter(const FMaxNavAreaData& Data, const FS
 		Filter = nullptr;
 		return;
 	}
-	if (Filter == Data.DefaultFilter.Get())
+	Include = Filter->GetIncludeFlags();
+	Exclude = Filter->GetExcludeFlags();
+	Filter->GetAllAreaCosts(TravelCosts, EntryCosts, RECAST_MAX_AREAS);
+	for (float Cost : TravelCosts)
 	{
-		// Only the provider's own filter is guaranteed to use the Recast implementation.
-		Native = static_cast<const FRecastQueryFilter*>(Filter->GetImplementation());
-	}
-	else
-	{
-		Overrides.SetNumUninitialized(2 * RECAST_MAX_AREAS);
-		Filter->GetAllAreaCosts(Overrides.GetData(), Overrides.GetData() + RECAST_MAX_AREAS, RECAST_MAX_AREAS);
-	}
-	for (int32 I = 0; I < RECAST_MAX_AREAS; ++I)
-	{
-		const double Cost = Native ? Native->getAreaCost(I) : Overrides[I];
-		MinimumCost = FMath::Min(MinimumCost, FMath::Max(0., Cost));
+		MinimumCost = FMath::Min(MinimumCost, FMath::Max(0., double(Cost)));
 	}
 }
 
-bool FMaxGraphQueryFilter::Price(int32 Id, uint16 Flags, double& Travel, double& Entry) const
+bool FMaxGraphQueryFilter::EvaluateIntervals(const FMaxIntervals* Intervals, bool bReverse, double Length, double* OutCost, FName* Blocker, int32 BaseArea, uint16 Flags, bool bLink) const
 {
-	Travel = 1.;
-	Entry = 0.;
-	if (!Filter)
-	{
-		return true;
-	}
-	if (Id < 0 || Id >= RECAST_MAX_AREAS || !(Flags & Filter->GetIncludeFlags()) || (Flags & Filter->GetExcludeFlags()))
-	{
-		return false;
-	}
-	Travel = Native ? Native->getAreaCost(Id) : Overrides[Id];
-#if WITH_FIXED_AREA_ENTERING_COST
-	Entry = Native ? Native->getAreaFixedCost(Id) : Overrides[Id + RECAST_MAX_AREAS];
-#endif
-	return Travel >= 0. && Travel < DT_UNWALKABLE_POLY_COST && Entry >= 0. && Entry < DT_UNWALKABLE_POLY_COST;
-}
-
-bool FMaxGraphQueryFilter::Blocked(FVector A, FVector B, bool bLeaving, double* OutCost, FName* Blocker,
-                                  int32 BaseArea, uint16 BaseFlags, bool bLink, FIntPoint Edge) const
-{
-	const double Length = FVector::Distance(A, B);
-	A.Z += Areas.Lift;
-	B.Z += Areas.Lift;
-	if (Areas.Areas.IsEmpty() || (!Areas.bWeighted && !bLeaving && Edge.X >= 0))
-	{
-		if (!Areas.Areas.IsEmpty() && Areas.CrossesObstacle(Edge, A, B, Blocker))
-		{
-			return true;
-		}
-		double Travel, Entry;
-		if (!Price(BaseArea, bLink ? BaseFlags : Areas.DefaultFlags, Travel, Entry))
-		{
-			return true;
-		}
-		if (OutCost)
-		{
-			*OutCost = Length * Travel + (bLink && BaseArea != RECAST_DEFAULT_AREA ? Entry : 0.);
-		}
-		return false;
-	}
-	struct FSpan { double Enter, Leave; int32 Area; };
-	TArray<FSpan, TInlineAllocator<4>> Spans;
-	TArray<double, TInlineAllocator<10>> Splits;
-	Splits.Add(0.);
-	Splits.Add(1.);
-	for (int32 I = 0; I < Areas.Areas.Num(); ++I)
-	{
-		double Enter, Leave;
-		if (!Areas.Clip(I, A, B, Enter, Leave))
-		{
-			continue;
-		}
-		const auto& Binding = Areas.Bindings[I];
-		if (bLeaving && Enter == 0. && Leave < 1. &&
-		    (A - Areas.Areas[I].GetBounds().GetCenter()).Dot(B - A) >= 0.)
-		{
-			continue;
-		}
-		if (Binding.bHard && Binding.Replace == INDEX_NONE)
-		{
-			if (Blocker)
-			{
-				*Blocker = Binding.Owner;
-			}
-			return true;
-		}
-		Spans.Add({Enter, Leave, I});
-		Splits.Add(Enter);
-		Splits.Add(Leave);
-	}
-
-	// Split overlapping volumes before charging distance and count entry only on an area change.
-	Splits.Sort();
-	double Total = 0.;
 	int32 Previous = INDEX_NONE;
-	for (int32 K = 1; K < Splits.Num(); ++K)
+	double Total = 0.;
+	auto Charge = [&](int32 Id, uint16 Mask, double Width, FName Owner)
 	{
-		const double Width = Splits[K] - Splits[K-1];
-		if (Width <= 0.)
-		{
-			continue;
-		}
-		const double T = Splits[K-1] + Width * .5;
-		int32 Id = BaseArea;
-		uint16 Flags = bLink ? BaseFlags : Areas.DefaultFlags;
-		FName Name;
-		for (const auto& Span : Spans)
-		{
-			const auto& Binding = Areas.Bindings[Span.Area];
-			if (Span.Enter <= T && Span.Leave >= T && (Binding.Replace == INDEX_NONE || Binding.Replace == Id))
-			{
-				Id = Binding.bHard ? INDEX_NONE : Binding.Id;
-				Name = Binding.Owner;
-				Flags = Binding.Flags;
-			}
-		}
-		double Travel, Entry;
-		if (Id == INDEX_NONE || !Price(Id, Flags, Travel, Entry))
+		if (Id < 0 || Id >= RECAST_MAX_AREAS || (Filter && (!(Mask & Include) || (Mask & Exclude) ||
+			!(TravelCosts[Id] >= 0.f && TravelCosts[Id] < FLT_MAX) || !(EntryCosts[Id] >= 0.f && EntryCosts[Id] < FLT_MAX))))
 		{
 			if (Blocker)
 			{
-				*Blocker = Name;
+				*Blocker = Owner;
 			}
-			return true;
+			return false;
 		}
-		Total += Length * Width * Travel;
-		if ((Previous != INDEX_NONE && Previous != Id) || (Previous == INDEX_NONE && bLink && Id != RECAST_DEFAULT_AREA))
+		Total += Length * Width * (Filter ? TravelCosts[Id] : 1.f);
+		if (Filter && Id != Previous && (Previous != INDEX_NONE || (bLink && Id != RECAST_DEFAULT_AREA)))
 		{
-			Total += Entry;
+			Total += EntryCosts[Id];
 		}
 		Previous = Id;
+		return true;
+	};
+
+	double Cursor = 0.;
+	if (Intervals)
+	{
+		for (int32 K = 0; K < Intervals->Num(); ++K)
+		{
+			const auto& Span = (*Intervals)[bReverse ? Intervals->Num() - 1 - K : K];
+			const double Start = bReverse ? 1. - Span.End : Span.Start;
+			if (Start > Cursor && !Charge(BaseArea, Flags, Start - Cursor, NAME_None))
+			{
+				return true;
+			}
+			if (!Charge(Span.Id, Span.Flags, Span.End - Span.Start, Span.Owner))
+			{
+				return true;
+			}
+			Cursor = bReverse ? 1. - Span.Start : Span.End;
+		}
+	}
+	if (Cursor < 1. && !Charge(BaseArea, Flags, 1. - Cursor, NAME_None))
+	{
+		return true;
 	}
 	if (OutCost)
 	{
 		*OutCost = Total;
 	}
 	return false;
+}
+
+bool FMaxGraphQueryFilter::BlockedEdge(int32 Segment, bool bReverse, double Length, double& OutCost, FName* Blocker, int32 BaseArea, uint16 Flags, bool bLink) const
+{
+	return EvaluateIntervals(Areas.Find(Segment, BaseArea), bReverse, Length, &OutCost, Blocker, BaseArea, bLink ? Flags : Areas.DefaultFlags, bLink);
+}
+
+bool FMaxGraphQueryFilter::Blocked(FVector A, FVector B, bool bLeaving, double* OutCost, FName* Blocker, int32 BaseArea, uint16 BaseFlags, bool bLink) const
+{
+	FOverlaps Overlaps;
+	CollectOverlaps(Areas, A, B, bLeaving, Overlaps);
+	FMaxIntervals Intervals;
+	ResolveIntervals(Overlaps, BaseArea, Intervals);
+	return EvaluateIntervals(&Intervals, false, FVector::Distance(A, B), OutCost, Blocker, BaseArea, bLink ? BaseFlags : Areas.DefaultFlags, bLink);
 }

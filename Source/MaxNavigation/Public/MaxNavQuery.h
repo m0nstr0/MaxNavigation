@@ -28,6 +28,9 @@ struct MAXNAVIGATION_API FMaxRouteInfo
 	FName Source;
 	FName Destination;
 	FName Barrier;
+
+	/** Foot-space bounds of rejected edges. A partial path may end before a closed gate. */
+	FBox RejectedBounds{ForceInit};
 	int32 Visited = 0;
 	bool bDanger = false;
 };
@@ -121,4 +124,10 @@ public:
 
 	/** Regenerate safe handoffs. Preserve explicit edits and reject vertically ambiguous candidates. */
 	static int32 BuildTransitions(UMaxNavigationSourceData& Level);
+
+private:
+	friend class AMaxNavigationData;
+
+	/** Only the registered graph may reuse traversal checks. Custom provider output needs validation. */
+	static FMaxNavResult FindInternal(UWorld& World, const FMaxNavRequest& Query, FSearch Graph, bool bNativeGraph, FBlocked Blocked = {}, FSearch SurfaceProvider = {}, TFunction<bool(const FVector&, FVector&)> ProjectFloor = {});
 };

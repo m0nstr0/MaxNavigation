@@ -5,7 +5,7 @@
 #include "MaxNavigationData.generated.h"
 
 struct FMaxNavGraph;
-struct FMaxNavAreaData;
+struct FMaxNavTraversalData;
 
 /** Path owned by UE. A graph path intentionally has no simulated polygon corridor. */
 struct MAXNAVIGATION_API FMaxNavigationPath : FNavigationPath
@@ -133,14 +133,15 @@ protected:
 
 private:
 	friend struct FMaxNavGraph;
+	friend struct FMaxNavBenchmark;
 	friend class FMaxNavRoutePlanner;
 	uint32 Revision = 0;
 	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> ActiveHazards;
 
 	/** Pin the current version for a query without keeping the publication lock during search. */
-	TSharedPtr<const FMaxNavGraph, ESPMode::ThreadSafe> Read(TSharedPtr<const FMaxNavAreaData>* OutAreas = nullptr) const;
-	void Publish(bool bForce, const FBox& Dirty);
-	TSharedPtr<const FMaxNavAreaData> AreaData;
+	TSharedPtr<const FMaxNavGraph, ESPMode::ThreadSafe> Read(TSharedPtr<const FMaxNavTraversalData>* OutAreas = nullptr) const;
+	void Publish(bool bForce, TConstArrayView<FBox> Dirty);
+	TSharedPtr<const FMaxNavTraversalData> AreaData;
 	/** Only the game thread reads level objects. Worker queries pin immutable positions and edges. */
 	TArray<TWeakObjectPtr<ULevel>> Fragments;
 	bool bGraphOnly = false;

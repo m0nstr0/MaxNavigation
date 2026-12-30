@@ -24,7 +24,7 @@ RuntimeGeneration=DynamicModifiersOnly
 
 When the first point is added to a streamed level, save the persistent level as well. Its Include Streaming Levels flag reserves the provider before the first fragment is shown. With no point selected, edit Graph Agents and add directed Level Links on the persistent graph by From and To node GUID. Unloaded or duplicate identifiers disable the seam. Reopen after changing the participating agent mask.
 
-A pure graph has no Detour polygon corridor. Async graph queries use FMaxNavGraph and a separate set of FAreaNavModifier shapes from the navigation octree. Test custom smart-link permissions, collision at off-graph endpoints and non-rectangular zones for your game.
+A pure graph has no Detour polygon corridor. Async queries pin the graph and its matching traversal data together. Test custom smart-link permissions, collision at off-graph endpoints and non-rectangular zones for your game.
 
 ## Checks
 
@@ -40,4 +40,10 @@ Run `doxygen Docs/Doxyfile` in this directory, or `python Docs/render.py` for a 
 
 The level owns editable points and links. UE can replace the navigation actor without losing the source. Each active agent profile queries a published graph on AMaxNavigationData. Set NavigationDataClass and SourceClass in the plugin settings to specialize the provider and the level records. Override BuildAnchorRules to publish immutable group data. Do not access actors from worker queries. Use a UNavigationQueryFilter for area costs and exclusions and the standard UPathFollowingComponent for movement. Check game-thread-only collision probes and owner-specific Smart Link permissions separately when using async requests.
 
-Use Dynamic Modifiers Only or Dynamic for moving obstacles. The game thread gathers areas from the navigation octree. FGraphAStar evaluates edges on demand. Geometry cached for NavArea_Null is independent of agent costs. Regional updates retain checks outside the affected bounds.
+Use Dynamic Modifiers Only or Dynamic for moving obstacles. The game thread reads UE's navigation octree. Each directed edge references a shared geometric segment. Standard and smart links retain their own direction, flags and base area. FMaxNavTraversalData stores disjoint area intervals in sparse pages of 64 segments. Changes to a modifier refresh the old and new bounds independently. Only changed pages are copied. FGraphAStar reads each interval in travel order and applies the caller’s filter, including fixed entry costs. The original shapes still serve endpoint connectors, projections and rays.
+
+### Measuring traversal
+
+In an isolated PIE session with automation tests enabled, run `MaxNavigation.Benchmark A B` with the zero-based indices of two mutually linked waypoints across an open passage. The synthetic blocker is 25 × 150 × 260 cm, normal to X. The command temporarily changes navigation, invalidates affected paths and removes the blocker. Use a fresh session for gameplay tests.
+
+Record the CPU trace channel. Inspect `MaxNavBench_Regular` and `MaxNavBench_Weighted` for 512 synchronous graph searches per case, after 32 warm-ups. `MaxNavBench_Close` and `MaxNavBench_Open` time 64 regional updates each, excluding component registration and octree flushing. Check the route signature, directed-edge mismatches, transitions and relocation checks in the log. `MaxNavigation_PublishChanges`, `MaxNavigation_GatherAreas` and `MaxNavigation_CompileIntervals` also run outside the benchmark.

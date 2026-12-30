@@ -13,7 +13,7 @@ static void Prepare(FMaxNavGraph& Graph)
 	{
 		const FVector P = Graph.Positions[I];
 		Graph.Bounds += P;
-		Graph.Cells.FindOrAdd(Graph.Cell(P)).Add(I);
+		Graph.Cells.FindOrAdd(Graph.Cell(P)).Points.Add(I);
 		Graph.Names.Emplace(*FString::FromInt(I));
 		Graph.Addresses.Add(Graph.Names.Last(), I);
 	}
@@ -32,7 +32,7 @@ bool FDirectedTest::RunTest(const FString&)
 	Graph.Outgoing[1].Add({2});
 	Graph.Outgoing[3].Add({2});
 	Prepare(Graph);
-	FMaxNavAreaData Clear;
+	FMaxNavTraversalData Clear;
 	FMaxNavRequest Q{Graph.Positions[0], Graph.Positions[2], Graph.Names[2]};
 	TestTrue(TEXT("Shortest directed path"), Graph.Route(Q, nullptr, Clear).Cost == 400.);
 	TestFalse(TEXT("Asymmetric reachability"), Graph.CanReach(2, 0));
@@ -47,9 +47,10 @@ bool FDirectedTest::RunTest(const FString&)
 	TestTrue(TEXT("Use a hazardous path only as a last resort"), Forced.bComplete && Forced.Info.bDanger && Forced.Cost == 400.);
 	Q.Hazards = {};
 	Q.bAllowPartial = true;
-	FMaxNavAreaData Walls;
-	Walls.Areas.Emplace(FVector(10, 250, 120), FTransform(FVector(320,0,0)), nullptr);
-	Walls.Bindings.Add({Walls.Areas[0].GetBounds(), TEXT("Door"), INDEX_NONE, INDEX_NONE, 0, true});
+	FMaxNavTraversalData Walls;
+	const FAreaNavModifier Door(FVector(10, 250, 120), FTransform(FVector(320,0,0)), nullptr);
+	Walls.Areas.Add({Door, Door.GetBounds(), TEXT("Door"), INDEX_NONE, INDEX_NONE, 0, true});
+	Walls.Compile(Graph);
 	const auto Prefix = Graph.Route(Q, nullptr, Walls);
 	TestTrue(TEXT("Blocked door returns reachable approach"), !Prefix.bComplete && Prefix.Points.Num() == 2 && Prefix.Info.Barrier == TEXT("Door"));
 	TestEqual(TEXT("Flood respects cached closure"), Graph.Reachable(Q, nullptr, Walls).CountSetBits(), 3);
@@ -75,7 +76,7 @@ bool FGraphCorpusTest::RunTest(const FString&)
 		return false;
 	}
 	int32 Tests = 0, Maps = 0, Edges = 0;
-	FMaxNavAreaData Clear;
+	FMaxNavTraversalData Clear;
 	for (int32 Row = 0; Row < Rows.Num(); )
 	{
 		TArray<FString> Fields;

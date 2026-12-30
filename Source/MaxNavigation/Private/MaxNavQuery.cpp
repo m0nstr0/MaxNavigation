@@ -225,6 +225,11 @@ FMaxNavResult FMaxNavRoutePlanner::FindWithProviders(UWorld& World, const FMaxNa
 
 FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Query, FSearch Graph, FBlocked Blocked, FSearch SurfaceProvider, TFunction<bool(const FVector&, FVector&)> ProjectFloor)
 {
+	return FindInternal(World, Query, MoveTemp(Graph), false, MoveTemp(Blocked), MoveTemp(SurfaceProvider), MoveTemp(ProjectFloor));
+}
+
+FMaxNavResult FMaxNavRoutePlanner::FindInternal(UWorld& World, const FMaxNavRequest& Query, FSearch Graph, bool bNativeGraph, FBlocked Blocked, FSearch SurfaceProvider, TFunction<bool(const FVector&, FVector&)> ProjectFloor)
+{
 	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_FindRoute);
 	check(IsInGameThread());
 	if (!FMath::IsFinite(Query.Tolerance) || Query.Tolerance < 0. || Query.Start.ContainsNaN() || Query.Goal.ContainsNaN() || Query.AgentIndex < 0 || Query.AgentIndex >= 16)
@@ -239,12 +244,18 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 	};
 	auto* Mesh = MeshFor(World, Query.AgentIndex);
 	const bool HasVolumes = bool(TActorIterator<AMaxNavigationVolume>(&World));
-	auto Valid = [&](const FMaxNavResult& Result)
+	auto Valid = [&](const FMaxNavResult& Result, bool bChecked = false)
 	{
+		// Native A* and its endpoint connectors already checked modifiers with the correct
+		// directed link flags. Checking again as plain world segments loses the link area.
+		if (bChecked && !HasVolumes)
+		{
+			return true;
+		}
 		for (int32 I = 1; I < Result.Points.Num(); ++I)
 		{
 			const FVector A = Result.Points[I - 1].Location, B = Result.Points[I].Location;
-			if (Excluded(A, B, I == 1 && A.Equals(Query.Start, 1.)))
+			if (!bChecked && Excluded(A, B, I == 1 && A.Equals(Query.Start, 1.)))
 			{
 				return false;
 			}
@@ -289,7 +300,7 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		}
 		else if (const auto* Provider = Cast<AMaxNavigationData>(Mesh))
 		{
-			TSharedPtr<const FMaxNavAreaData> LocalAreas;
+			TSharedPtr<const FMaxNavTraversalData> LocalAreas;
 			// Explicit planner callers share the registered graph, including streaming seams.
 			if (const auto View = Provider->Read(&LocalAreas))
 			{
@@ -309,7 +320,7 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 				R = View->Route(Local, &World, *LocalAreas, Blocked ? &Blocked : nullptr);
 			}
 		}
-		if (!Valid(R))
+		if (!Valid(R, bNativeGraph || !Graph))
 		{
 			R = {};
 		}
@@ -544,7 +555,7 @@ int32 FMaxNavGraph::Closest(FVector P, FVector Extent, FName Exact) const
 			{
 				if (const auto* Group = Cells.Find(FIntVector(X, Y, Z)))
 				{
-					for (int32 I : *Group)
+					for (int32 I : Group->Points)
 					{
 						Visit(I);
 					}
@@ -689,7 +700,8 @@ void FMaxNavGraph::Build(UWorld& World, const UMaxNavigationSourceData* Source, 
 	{
 		const auto* Node = Nodes[I].Get();
 		const FVector V = Positions[I];
-		Cells.FindOrAdd(Cell(V)).Add(I);
+		// Closest() must be ready before the NavLinkProxy pass attaches off-mesh links.
+		Cells.FindOrAdd(Cell(V)).Points.Add(I);
 		Indices.Add(Node, I);
 		if (!Node->Address.IsNone())
 		{

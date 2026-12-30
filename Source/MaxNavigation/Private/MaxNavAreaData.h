@@ -5,63 +5,97 @@
 #include "NavMesh/RecastNavMesh.h"
 
 class AMaxNavigationData;
-class FRecastQueryFilter;
+struct FMaxNavGraph;
 
-/** Geometry collected on the game thread. Workers never resolve area classes, owners or instance delegates. */
+/** Resolved on the game thread. No class lookup or instance delegate can run on a worker. */
 struct FMaxNavAreaData
 {
-	struct FBinding
+	FAreaNavModifier Shape;
+	FBox SourceBounds;
+	FName Owner;
+	int32 Id;
+	int32 Replace;
+	uint16 Flags;
+	bool bHard;
+
+	/** Clip the lifted segment against the footprint expanded by the agent radius. */
+	bool Clip(FVector A, FVector B, double Radius, double& Entry, double& Exit) const;
+};
+
+/** A disjoint part of a segment, measured from its canonical lower-index endpoint. */
+struct FMaxAreaInterval
+{
+	double Start;
+	double End;
+	int32 Id;
+	uint16 Flags;
+	FName Owner;
+
+	bool operator==(const FMaxAreaInterval&) const = default;
+};
+
+/** Unspecified sections retain the base area of the directed edge. */
+using FMaxIntervals = TArray<FMaxAreaInterval, TInlineAllocator<2>>;
+
+/** Immutable query state published independently of graph topology, for one agent profile. */
+struct FMaxNavTraversalData
+{
+	/** Only modified segments need storage. A replacement can depend on a smart link's base area. */
+	struct FPage
 	{
-		FBox SourceBounds;
-		FName Owner;
-		int32 Id;
-		int32 Replace;
-		uint16 Flags;
-		bool bHard;
+		TMap<int32, FMaxIntervals> Default;
+		TMap<FIntPoint, FMaxIntervals> Replacements;
 	};
 
-	TArray<FAreaNavModifier> Areas;
-	TArray<FBinding> Bindings;
+	static constexpr int32 PageSize = 64;
+	TArray<TSharedPtr<const FPage>> Pages;
+
+	/** Resolved shapes support arbitrary endpoint connectors, point projections and raycasts. */
+	TArray<FMaxNavAreaData> Areas;
 	double Radius = 0.;
 	double Lift = 0.;
 	uint16 DefaultFlags = 1;
-	bool bWeighted = false;
 	FSharedConstNavQueryFilter DefaultFilter;
 
-	/** Retain unaffected elements and query the UE octree for the dirty region only. */
-	void Gather(AMaxNavigationData& Data, const FBox& Bounds, const FMaxNavAreaData* Old = nullptr, TConstArrayView<FVector> Points = {});
+	/** Refresh only affected sources. Return bounds of actual changes, in world coordinates. */
+	void Gather(AMaxNavigationData& Data, const FBox& Bounds, TConstArrayView<FBox> Dirty, const FMaxNavTraversalData* Old, TArray<FBox>& Changes);
 
-	/** Clip a segment against an agent-expanded world-space box, cylinder or convex footprint. */
-	bool Clip(int32 Index, FVector A, FVector B, double& Entry, double& Exit) const;
+	/** Compile changed pages, sharing untouched pages with older queries. Boxes are in world coordinates. */
+	void Compile(const FMaxNavGraph& Graph, const FMaxNavTraversalData* Old = nullptr, TConstArrayView<FBox> Changes = {});
 
-	/** Memoize geometry only for ordinary graph edges in null-area worlds. Filters stay per request. */
-	bool CrossesObstacle(FIntPoint Edge, FVector A, FVector B, FName* Owner) const;
+	/** Look up the prepared intervals of a graph segment without geometry tests or locking. */
+	const FMaxIntervals* Find(int32 Segment, int32 Base) const;
 
-private:
-	struct FContact { FName Owner; bool bBlocked; };
-	mutable FRWLock CacheLock;
-	mutable TMap<FIntPoint, FContact> Contacts;
+	/** Convert changed world bounds to the foot-space envelope of affected segments. */
+	FBox FootBounds(const FBox& Box) const
+	{
+		return Box.ExpandBy(FVector(Radius, Radius, 0.)).ShiftBy(FVector(0., 0., -Lift));
+	}
 };
 
-/** Per-request adapter. Standard Recast queries read the provider's filter directly. */
+/** Evaluate the same UE query filter on precompiled edges and transient world-space segments. */
 class FMaxGraphQueryFilter
 {
 public:
-	explicit FMaxGraphQueryFilter(const FMaxNavAreaData& Data, const FSharedConstNavQueryFilter& Custom = nullptr);
+	explicit FMaxGraphQueryFilter(const FMaxNavTraversalData& Data, const FSharedConstNavQueryFilter& Custom = nullptr);
 
-	/** Return true for a forbidden interval. Otherwise integrate costs in traversal order. */
-	bool Blocked(FVector A, FVector B, bool bLeaving = false, double* OutCost = nullptr, FName* Blocker = nullptr,
-	             int32 BaseArea = RECAST_DEFAULT_AREA, uint16 BaseFlags = 0, bool bLink = false, FIntPoint Edge = FIntPoint(-1, -1)) const;
+	/** Transient geometry only. Escape applies to the first connector of a trapped agent. */
+	bool Blocked(FVector A, FVector B, bool bLeaving = false, double* OutCost = nullptr, FName* Blocker = nullptr, int32 BaseArea = RECAST_DEFAULT_AREA, uint16 BaseFlags = 0, bool bLink = false) const;
+
+	/** Traverse a canonical segment in either direction. No modifier clipping is performed here. */
+	bool BlockedEdge(int32 Segment, bool bReverse, double Length, double& OutCost, FName* Blocker, int32 BaseArea, uint16 Flags, bool bLink) const;
 
 protected:
-	const FMaxNavAreaData& Areas;
+	const FMaxNavTraversalData& Areas;
 	const FNavigationQueryFilter* Filter = nullptr;
 	double MinimumCost = 1.;
 
 private:
-	bool Price(int32 Id, uint16 Flags, double& Travel, double& Entry) const;
+	/** Integrate in travel order, charging the entry fee only when entering a different area. */
+	bool EvaluateIntervals(const FMaxIntervals* Intervals, bool bReverse, double Length, double* OutCost, FName* Blocker, int32 BaseArea, uint16 Flags, bool bLink) const;
 
-	const FRecastQueryFilter* Native = nullptr;
-	// User filters can install any INavigationQueryFilterInterface. Never cast an unknown implementation.
-	TArray<float> Overrides;
+	float TravelCosts[RECAST_MAX_AREAS];
+	float EntryCosts[RECAST_MAX_AREAS];
+	uint16 Include = 0xffff;
+	uint16 Exclude = 0;
 };

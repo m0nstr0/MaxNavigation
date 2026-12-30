@@ -40,6 +40,7 @@ struct FMaxNavGraph
 		int32 Link = INDEX_NONE;
 		int32 AreaId = INDEX_NONE;
 		uint16 Flags = 0;
+		int32 Segment = INDEX_NONE;
 	};
 
 	TArray<TArray<FEdge>> Outgoing;
@@ -59,7 +60,30 @@ struct FMaxNavGraph
 	}
 	double Lift = 0.;
 	TArray<FVector> Positions;
-	TMap<FIntVector, TArray<int32>> Cells;
+	/** One canonical segment for both directions and any parallel smart links. */
+	struct FSegment
+	{
+		int32 A;
+		int32 B;
+		double Length;
+	};
+
+	/** Points serve nearest-anchor queries. Segment bounds also cover cells without an endpoint. */
+	struct FCell
+	{
+		TArray<int32> Points;
+		TArray<int32> Segments;
+	};
+
+	TArray<FSegment> Segments;
+	TMap<FIntVector, FCell> Cells;
+
+	/** Exceptionally long off-mesh links must not allocate an unbounded number of cells. */
+	TArray<int32> LongSegments;
+
+	/** Collect segments intersecting the probe-expanded dirty box in foot coordinates. */
+	void CollectSegments(const FBox& Box, TSet<int32>& Out) const;
+
 	TMap<FName, int32> Addresses;
 	TMap<FIntPoint, FNavLinkId> Smart;
 	TArray<FNavLinkId> LinkIds;
@@ -84,9 +108,9 @@ struct FMaxNavGraph
 	void Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent,
 	           TConstArrayView<TWeakObjectPtr<ULevel>> Fragments = {}, AMaxNavigationData* Provider = nullptr);
 	void DeniedLinks(const UObject* Owner, TSet<int32>& Out) const;
-	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas) const;
+	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas) const;
 	int32 Closest(FVector P, FVector Extent, FName Exact = NAME_None) const;
-	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavAreaData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
+	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavTraversalData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
 	FMaxNavPolicy Resolve(FVector P) const;
 	static FIntVector Cell(FVector P);
 };
