@@ -42,6 +42,8 @@ The level owns editable points and links. UE can replace the navigation actor wi
 
 Use Dynamic Modifiers Only or Dynamic for moving obstacles. The game thread reads UE's navigation octree. Each directed edge references a shared geometric segment. Standard and smart links retain their own direction, flags and base area. FMaxNavTraversalData stores disjoint area intervals in sparse pages of 64 segments. Changes to a modifier refresh the old and new bounds independently. Only changed pages are copied. FGraphAStar reads each interval in travel order and applies the caller’s filter, including fixed entry costs. The original shapes still serve endpoint connectors, projections and rays.
 
+If a sphere defines a forbidden radius for the path centerline, add `MaxNavModifierTags::CenterlineSphere` to the `USphereComponent` before registration. The graph clips against the sphere in 3D without adding the agent radius. Other modifiers and Recast are unchanged. For blocked routes, the approach score includes the cost to reach each candidate and the estimated remaining cost.
+
 ### Measuring traversal
 
 In an isolated PIE session with automation tests enabled, run `MaxNavigation.Benchmark A B` with the zero-based indices of two mutually linked waypoints across an open passage. The synthetic blocker is 25 × 150 × 260 cm, normal to X. The command temporarily changes navigation, invalidates affected paths and removes the blocker. Use a fresh session for gameplay tests.

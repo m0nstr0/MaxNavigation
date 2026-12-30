@@ -6,6 +6,8 @@
 #include "NavigationOctree.h"
 #include "NavigationSystem.h"
 #include "MaxNavGraph.h"
+#include "MaxNavModifierTags.h"
+#include "Components/SphereComponent.h"
 #include "Algo/AnyOf.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
@@ -100,7 +102,10 @@ void FMaxNavTraversalData::Gather(AMaxNavigationData& Data, const FBox& Bounds, 
 			continue;
 		}
 		const FBox Source = Element.Bounds.GetBox();
-		const FName Owner = GetFNameSafe(Element.GetSourceElement()->GetWeakUObject().Get());
+		const auto* SourceObject = Element.GetSourceElement()->GetWeakUObject().Get();
+		const FName Owner = GetFNameSafe(SourceObject);
+		const auto* Sphere = Cast<USphereComponent>(SourceObject);
+		const bool bCenterline = Sphere && Sphere->ComponentHasTag(MaxNavModifierTags::CenterlineSphere);
 		const auto Modifiers = Element.GetModifierForAgent(&Data.GetConfig());
 		TArray<FTransform> Instances;
 		const auto& Delegate = Element.Data->NavDataPerInstanceTransformDelegate;
@@ -132,7 +137,7 @@ void FMaxNavTraversalData::Gather(AMaxNavigationData& Data, const FBox& Bounds, 
 			const uint16 Flags = Type->GetDefaultObject<UNavArea>()->GetAreaFlags();
 			auto Add = [&](const FAreaNavModifier& Geometry)
 			{
-				Areas.Add({Geometry, Source, Owner, Id, OldId, Flags, Hard});
+				Areas.Add({Geometry, Source, Owner, Id, OldId, Flags, Hard, bCenterline});
 				if (Old)
 				{
 					Changes.Add(Geometry.GetBounds());
@@ -206,27 +211,39 @@ bool FMaxNavAreaData::Clip(FVector A, FVector B, double Radius, double& Entry, d
 	{
 		FCylinderNavAreaData C;
 		Area.GetCylinder(C);
-		if (!Height(C.Origin.Z, C.Origin.Z + C.Height))
+		// UE exports sphere components as cylinders with their origin at the bottom.
+		FVector Offset = A - C.Origin;
+		FVector Direction = D;
+		double Clearance = C.Radius;
+		if (bCenterlineSphere)
 		{
-			return false;
+			Offset.Z -= C.Height * .5;
 		}
-		const FVector Offset = A - C.Origin;
-		const double L = D.SizeSquared2D();
-		const double Along = Offset.X * D.X + Offset.Y * D.Y;
-		const double R = Offset.SizeSquared2D() - FMath::Square(C.Radius + Radius);
+		else
+		{
+			if (!Height(C.Origin.Z, C.Origin.Z + C.Height))
+			{
+				return false;
+			}
+			Offset.Z = Direction.Z = 0.;
+			Clearance += Radius;
+		}
+		const double L = Direction.SizeSquared();
+		const double Along = Offset.Dot(Direction);
+		const double R = Offset.SizeSquared() - FMath::Square(Clearance);
 		if (L < UE_DOUBLE_SMALL_NUMBER)
 		{
-			return R <= 0.;
+			return bCenterlineSphere ? R < 0. : R <= 0.;
 		}
 		const double Delta = Along * Along - L * R;
-		if (Delta < 0.)
+		if (Delta < 0. || (bCenterlineSphere && Delta == 0.))
 		{
 			return false;
 		}
 		const double Half = FMath::Sqrt(Delta);
 		Entry = FMath::Max(Entry, (-Along - Half) / L);
 		Exit = FMath::Min(Exit, (-Along + Half) / L);
-		return Exit >= Entry;
+		return bCenterlineSphere ? Exit > Entry : Exit >= Entry;
 	}
 	case ENavigationShapeType::Convex:
 	{
@@ -339,7 +356,8 @@ void CollectOverlaps(const FMaxNavTraversalData& Data, FVector A, FVector B, boo
 		{
 			continue;
 		}
-		if (bLeaving && First == 0. && Last < 1. && (A - Area.Shape.GetBounds().GetCenter()).Dot(B - A) >= 0.)
+		if (bLeaving && First == 0. && Last < 1. && (A - (Area.bCenterlineSphere
+			? Area.SourceBounds.GetCenter() : Area.Shape.GetBounds().GetCenter())).Dot(B - A) >= 0.)
 		{
 			continue;
 		}

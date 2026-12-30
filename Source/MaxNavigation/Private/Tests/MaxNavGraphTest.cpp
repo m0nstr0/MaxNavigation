@@ -20,6 +20,35 @@ static void Prepare(FMaxNavGraph& Graph)
 	Graph.IndexConnections();
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FApproachTest, "Max.Navigation.PartialApproach", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FApproachTest::RunTest(const FString&)
+{
+	// A second door is nearer the destination but is only reachable via a distant staircase.
+	FMaxNavGraph Graph;
+	Graph.Positions = {{0,0,0}, {200,0,0}, {1000,0,0}, {0,3000,-400}, {800,0,-400}};
+	Graph.Outgoing.SetNum(5);
+	Graph.Outgoing[0].Add({1});
+	Graph.Outgoing[1].Add({2});
+	Graph.Outgoing[0].Add({3});
+	Graph.Outgoing[3].Add({4});
+	Graph.Outgoing[4].Add({2});
+	Prepare(Graph);
+
+	FMaxNavTraversalData Walls;
+	const FAreaNavModifier Near(FVector(10, 50, 50), FTransform(FVector(300,0,0)), nullptr);
+	const FAreaNavModifier Far(FVector(10, 50, 50), FTransform(FVector(900,0,-200)), nullptr);
+	Walls.Areas.Add({Near, Near.GetBounds(), TEXT("SameFloor"), INDEX_NONE, INDEX_NONE, 0, true});
+	Walls.Areas.Add({Far, Far.GetBounds(), TEXT("Downstairs"), INDEX_NONE, INDEX_NONE, 0, true});
+	Walls.Compile(Graph);
+	FMaxNavRequest Q{Graph.Positions[0], Graph.Positions[2], Graph.Names[2]};
+	Q.bAllowPartial = true;
+	const auto Prefix = Graph.Route(Q, nullptr, Walls);
+	TestTrue(TEXT("Approach the door on this floor"), !Prefix.bComplete && Prefix.Points.Num() == 2 &&
+		Prefix.Points.Last().Location == Graph.Positions[1] && Prefix.Info.Barrier == TEXT("SameFloor"));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FDirectedTest, "Max.Navigation.Directed", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FDirectedTest::RunTest(const FString&)

@@ -100,12 +100,21 @@ public:
 			{
 				RejectedBounds += View.Positions[View.Index(From)];
 				RejectedBounds += View.Positions[View.Index(To)];
-			}
-			if (!bFlood && GetHeuristicCost(From, Goal) < Nearest)
-			{
-				Nearest = GetHeuristicCost(From, Goal);
-				StoppedAt = From;
-				Reason = Barrier;
+				// A door one floor down may look closer in 3D but be a long walk away.
+				// Rank reachable approaches by cost already paid plus the remaining estimate.
+				const double Remaining = GetHeuristicCost(From, Goal);
+				if (Search && GetHeuristicCost(To, Goal) < Remaining)
+				{
+					const auto* Node = Search->NodePool.Find(From);
+					const double Estimate = Node->TraversalCost + Remaining * GetHeuristicScale();
+					if (Estimate < BestApproach || (Estimate == BestApproach && Remaining < Nearest))
+					{
+						BestApproach = Estimate;
+						Nearest = Remaining;
+						StoppedAt = From;
+						Reason = Barrier;
+					}
+				}
 			}
 			return false;
 		}
@@ -135,6 +144,8 @@ public:
 	mutable double LastCost = 0.;
 	mutable FIntPoint LastEdge = FIntPoint(-1, -1);
 	mutable bool bSkipped = false;
+	FGraphAStar<FMaxNavGraph>* Search = nullptr;
+	mutable double BestApproach = TNumericLimits<double>::Max();
 	mutable double Nearest = TNumericLimits<double>::Max();
 	mutable int32 StoppedAt = INDEX_NONE;
 	mutable FName Reason;
@@ -279,6 +290,7 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 	Visit.Goal = Visit.Ref(B);
 	Visit.bAllowDanger = Visit.Unsafe(Positions[A], Positions[A]) || Visit.Unsafe(Positions[B], Positions[B]);
 	FGraphAStar<FMaxNavGraph> Search(*this);
+	Visit.Search = &Search;
 	FMaxNavResult Prefix;
 	for (;;)
 	{
@@ -355,6 +367,7 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 		Visit.bAllowDanger = true;
 		Visit.StoppedAt = INDEX_NONE;
 		Visit.Reason = NAME_None;
+		Visit.BestApproach = TNumericLimits<double>::Max();
 		Visit.Nearest = TNumericLimits<double>::Max();
 	}
 	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.Goal, 1.))

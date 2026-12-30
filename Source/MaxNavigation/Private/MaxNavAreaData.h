@@ -18,7 +18,10 @@ struct FMaxNavAreaData
 	uint16 Flags;
 	bool bHard;
 
-	/** Clip the lifted segment against the footprint expanded by the agent radius. */
+	/** The source sphere defines clearance for the path itself, including height. */
+	bool bCenterlineSphere = false;
+
+	/** Clip the lifted segment against the area, expanding physical footprints by agent radius. */
 	bool Clip(FVector A, FVector B, double Radius, double& Entry, double& Exit) const;
 };
 

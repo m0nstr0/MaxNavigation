@@ -30,6 +30,28 @@ static FMaxNavAreaData Area(double Low, double High, int32 Row, int32 Id, int32 
 	return {Box, Box.GetBounds(), TEXT("TestArea"), Id, Replace, 1, Id == INDEX_NONE};
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCenterline, "Max.Navigation.Intervals.Centerline", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCenterline::RunTest(const FString&)
+{
+	const FAreaNavModifier Cylinder(100.f, 200.f, FTransform(FVector(0., 0., -100.)), nullptr);
+	FMaxNavAreaData Area{Cylinder, Cylinder.GetBounds(), TEXT("Sphere"), INDEX_NONE, INDEX_NONE, 0, true};
+	double First, Last;
+	auto Crosses = [&](double Y, double Z)
+	{
+		return Area.Clip(FVector(-200., Y, Z), FVector(200., Y, Z), 34., First, Last);
+	};
+	TestTrue(TEXT("Physical clearance includes the agent"), Crosses(125., 0.));
+	Area.bCenterlineSphere = true;
+	TestFalse(TEXT("Authored clearance excludes the agent"), Crosses(125., 0.));
+	TestFalse(TEXT("No corner outside the sphere"), Crosses(80., 80.));
+	TestFalse(TEXT("Tangent remains open"), Crosses(100., 0.));
+	TestTrue(TEXT("Crossing is blocked"), Crosses(0., 0.) && First == .25 && Last == .75);
+	TestTrue(TEXT("Vertical crossing"), Area.Clip(FVector(0., 0., -200.), FVector(0., 0., 200.), 34., First, Last)
+		&& First == .25 && Last == .75);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRegional, "Max.Navigation.Intervals.Regional", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FRegional::RunTest(const FString&)
