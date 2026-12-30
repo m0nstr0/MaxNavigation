@@ -7,16 +7,13 @@
 class UMaxNavigationSourceData;
 class UNavigationPath;
 
-/** Per-world opt-in. Leaves the engine defaults, disabled worlds and custom providers untouched. */
+/** Project navigation system configured through Engine.NavigationSystemClassName. */
 UCLASS()
 class MAXNAVIGATION_API UMaxNavigationSystem : public UNavigationSystemV1
 {
 	GENERATED_BODY()
 
 public:
-	/** Install a transient configuration only before engine navigation initialization. */
-	static void Prepare(UWorld* World, const UWorld::InitializationValues Options);
-
 	/** Does this agent need any Recast tiles in this world? INDEX_NONE examines all agents. */
 	static bool UsesSurface(const UWorld& World, int32 AgentIndex);
 

@@ -8,6 +8,7 @@
 #include "Components/BoxComponent.h"
 #include "Components/SphereComponent.h"
 #include "NavAreas/NavArea_Obstacle.h"
+#include "NavAreas/NavArea_Null.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Character.h"
@@ -49,7 +50,7 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 		const bool bMarked = Case != 0 && Case != 4;
 		const bool bDeferred = Case == 2;
 		const bool bOff = Case == 3;
-		const bool bExpectHook = bMarked && !bOff && Case != 5;
+		const bool bUseGraph = bMarked && !bOff && Case != 5;
 		UWorld::InitializationValues Options;
 		Options.CreateNavigation(!bDeferred).CreateAISystem(false).AllowAudioPlayback(false).ShouldSimulatePhysics(false);
 		UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, NAME_None, nullptr, true, ERHIFeatureLevel::Num, &Options, true);
@@ -82,7 +83,9 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 		}
 		if (Case == 5)
 		{
-			WS->SetNavigationSystemConfigOverride(DuplicateObject<UNavigationSystemConfig>(Original, WS));
+			auto* Override = DuplicateObject<UNavigationSystemConfig>(Original, WS);
+			Override->NavigationSystemClass = FSoftClassPath(UNavigationSystemV1::StaticClass());
+			WS->SetNavigationSystemConfigOverride(Override);
 		}
 		const bool bWasDirty = World->GetPackage()->IsDirty();
 		World->InitWorld(Options);
@@ -94,15 +97,15 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 		auto* System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
 		const bool bChangedDirty = World->GetPackage()->IsDirty() != bWasDirty;
 		TestFalse(TEXT("No change to dirty flag"), bChangedDirty);
-		TestTrue(TEXT("Original class stays standard"), Original && Original->NavigationSystemClass.ResolveClass() == UNavigationSystemV1::StaticClass());
-		TestTrue(TEXT("Expected world provider"), bOff ? !System : (System && System->GetClass() == (bExpectHook ? UMaxNavigationSystem::StaticClass() : UNavigationSystemV1::StaticClass())));
+		TestTrue(TEXT("Engine-configured class stays intact"), Original && Original->NavigationSystemClass.ResolveClass() == UMaxNavigationSystem::StaticClass());
+		TestTrue(TEXT("Expected world provider"), bOff ? !System : (System && System->GetClass() == (Case != 5 ? UMaxNavigationSystem::StaticClass() : UNavigationSystemV1::StaticClass())));
 		ANavigationData* Data = nullptr;
 		bool bSentinel = false;
 		if (System && !System->GetSupportedAgents().IsEmpty())
 		{
 			const auto Agent = System->GetSupportedAgents()[0];
-			TestTrue(TEXT("Correct agent class"), (bExpectHook && Case != 6) ? Agent.GetNavDataClass<ANavigationData>()->IsChildOf(AMaxNavigationData::StaticClass()) : Agent.GetNavDataClass<ANavigationData>() == ARecastNavMesh::StaticClass());
-			if (bExpectHook && Case != 6)
+			TestTrue(TEXT("Correct agent class"), (bUseGraph && Case != 6) ? Agent.GetNavDataClass<ANavigationData>()->IsChildOf(AMaxNavigationData::StaticClass()) : Agent.GetNavDataClass<ANavigationData>() == ARecastNavMesh::StaticClass());
+			if (bUseGraph && Case != 6)
 			{
 				// Test UE automatic creation with no ARecastNavMesh or bounds present.
 				FNavigationSystem::AddNavigationSystemToWorld(*World, FNavigationSystemRunMode::GameMode);
@@ -129,11 +132,21 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 					}
 					TestEqual(TEXT("Stock async round trip"), *Done, 1);
 					UE_LOG(LogTemp, Display, TEXT("PROBE_GRAPH case=%d tiles=%d async=%d"), Case, CastChecked<ARecastNavMesh>(Data)->GetNumActiveTiles(), *Done);
-					auto& Areas = CastChecked<AMaxNavigationData>(Data)->Areas;
+					auto* Network = CastChecked<AMaxNavigationData>(Data);
+					auto Flush = [&] { System->ProcessPendingOctreeUpdates(); Network->RefreshGraph(); };
 					const FVector Blocker(290, 6, 52);
-					Areas.Block(WS, Blocker, 45.f);
+					auto* Barrier = NewObject<USphereComponent>(WS);
+					Barrier->InitSphereRadius(45.f);
+					Barrier->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+					Barrier->SetWorldLocation(Blocker);
+					Barrier->bDynamicObstacle = true;
+					Barrier->SetAreaClassOverride(UNavArea_Null::StaticClass());
+					Barrier->SetCanEverAffectNavigation(true);
+					Barrier->RegisterComponent();
+					Flush();
 					TestFalse(TEXT("Dynamic exclusion changes the directed path"), System->FindPathSync(Agent, Query).IsSuccessful());
-					Areas.Release(WS);
+					Barrier->DestroyComponent();
+					Flush();
 					TestTrue(TEXT("Released exclusion restores the path"), System->FindPathSync(Agent, Query).IsSuccessful());
 					// Two filters on one provider must not change one another or rebuild topology.
 					auto* Zone = NewObject<USphereComponent>(WS);
@@ -144,7 +157,7 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 					Zone->SetAreaClassOverride(UNavArea_Obstacle::StaticClass());
 					Zone->SetCanEverAffectNavigation(true);
 					Zone->RegisterComponent();
-					Areas.RegisterShape(Zone);
+					Flush();
 					const int32 AreaId = Data->GetAreaID(UNavArea_Obstacle::StaticClass());
 					TestTrue(TEXT("Registered weighted area"), AreaId >= 0 && AreaId < 64);
 					if (AreaId >= 0 && AreaId < 64)
@@ -160,7 +173,7 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 						Restricted.QueryFilter = Allow;
 						auto Weighted = System->FindPathSync(Agent, Restricted);
 						TestTrue(TEXT("Custom cost applies only to intersecting edge"), Weighted.IsSuccessful() &&
-							Weighted.Path->GetCost() > 900. && Weighted.Path->GetCost() < 950.);
+							Weighted.Path->GetCost() > 580. && Weighted.Path->GetCost() < 800.);
 						TestEqual(TEXT("Queries reuse published graph"), CastChecked<AMaxNavigationData>(Data)->GetLinkRevision(), Revision);
 					}
 					Zone->DestroyComponent();

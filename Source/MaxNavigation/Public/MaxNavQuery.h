@@ -47,6 +47,7 @@ struct MAXNAVIGATION_API FMaxNavRequest
 	FName Deferred;
 	TConstArrayView<FSphere> Hazards;
 	const TSet<int32>* DeniedLinks = nullptr;
+	double CostLimit = TNumericLimits<double>::Max();
 };
 
 /** A contiguous range of waypoints or polygons within one route, indexed by the returned path points. */

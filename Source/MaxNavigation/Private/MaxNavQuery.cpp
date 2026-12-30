@@ -1,15 +1,13 @@
 #include "MaxNavQuery.h"
 #include "AI/Navigation/NavQueryFilter.h"
 #include "MaxNavigationData.h"
-#include "MaxNavSnapshot.h"
+#include "MaxNavGraph.h"
 
 #include "Trace/Trace.h"
 #include "VisualLogger/VisualLogger.h"
 #include "ProfilingDebugging/CountersTrace.h"
 #include "Misc/CoreDelegates.h"
-#include "MaxDirectedGraph.h"
 #include "MaxNavProjectSettings.h"
-#include "MaxNavObstacles.h"
 #include "Components/BrushComponent.h"
 #include "Engine/World.h"
 #include "Engine/LevelStreaming.h"
@@ -234,10 +232,10 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		return {};
 	}
 	const auto* Level = UMaxNavigationSourceData::Find(&World);
-	const auto* Obstacles = FMaxNavAreas::Get(&World, Query.AgentIndex);
+	const auto* Obstacles = AMaxNavigationData::ForAgent(&World, Query.AgentIndex);
 	auto Excluded = [&](FVector A, FVector B, bool Leave)
 	{
-		return (Blocked && Blocked(A, B, Leave)) || (Obstacles && Obstacles->Test(A, B, Leave));
+		return (Blocked && Blocked(A, B, Leave)) || (Obstacles && Obstacles->IsBlocked(A, B, Leave, Query.Filter));
 	};
 	auto* Mesh = MeshFor(World, Query.AgentIndex);
 	const bool HasVolumes = bool(TActorIterator<AMaxNavigationVolume>(&World));
@@ -291,8 +289,9 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		}
 		else if (const auto* Provider = Cast<AMaxNavigationData>(Mesh))
 		{
+			TSharedPtr<const FMaxNavAreaData> LocalAreas;
 			// Explicit planner callers share the registered graph, including streaming seams.
-			if (const auto View = Provider->Read())
+			if (const auto View = Provider->Read(&LocalAreas))
 			{
 				TSet<int32> Denied;
 				View->DeniedLinks(Q.Owner, Denied);
@@ -307,7 +306,7 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 				{
 					Local.Hazards = MakeArrayView(*Hazards);
 				}
-				R = View->Route(Local, &World, Blocked ? &Blocked : nullptr);
+				R = View->Route(Local, &World, *LocalAreas, Blocked ? &Blocked : nullptr);
 			}
 		}
 		if (!Valid(R))
@@ -362,7 +361,7 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 	}
 
 	// A vertex is a real handoff, not a polygon ref. Re-project after tile rebuilds.
-	TArray<FMaxNavSnapshot::FPortal> Portals;
+	TArray<FMaxNavGraph::FPortal> Portals;
 	for (const auto& T : Level->Transitions)
 	{
 		const auto* P = Level->NavigationPoints.FindByPredicate([&](const auto& N)
@@ -375,10 +374,10 @@ FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Que
 		}
 	}
 
-	return FMaxNavSnapshot::Compose(Query, Resolve(World, Query.Start, Query.AgentIndex), MoveTemp(Direct), Portals, Points, Surface);
+	return FMaxNavGraph::Compose(Query, Resolve(World, Query.Start, Query.AgentIndex), MoveTemp(Direct), Portals, Points, Surface);
 }
 
-FMaxNavResult FMaxNavSnapshot::Compose(const FMaxNavRequest& Query, const FMaxNavPolicy& Policy, FMaxNavResult Direct,
+FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPolicy& Policy, FMaxNavResult Direct,
                                        const TArray<FPortal>& Portals, const FMaxNavRoutePlanner::FSearch& Points,
                                        const FMaxNavRoutePlanner::FSearch& Surface)
 {
@@ -496,12 +495,12 @@ FMaxNavResult FMaxNavSnapshot::Compose(const FMaxNavRequest& Query, const FMaxNa
 	}
 }
 
-FIntVector FMaxNavSnapshot::Cell(FVector P)
+FIntVector FMaxNavGraph::Cell(FVector P)
 {
 	return FIntVector(FMath::FloorToInt(P.X / 400.), FMath::FloorToInt(P.Y / 400.), FMath::FloorToInt(P.Z / 240.));
 }
 
-int32 FMaxNavSnapshot::Closest(FVector P, FVector Extent, FName Exact) const
+int32 FMaxNavGraph::Closest(FVector P, FVector Extent, FName Exact) const
 {
 	if (!Exact.IsNone())
 	{
@@ -556,7 +555,7 @@ int32 FMaxNavSnapshot::Closest(FVector P, FVector Extent, FName Exact) const
 	return Index;
 }
 
-FMaxNavPolicy FMaxNavSnapshot::Resolve(FVector P) const
+FMaxNavPolicy FMaxNavGraph::Resolve(FVector P) const
 {
 	auto Policy = DefaultPolicy;
 	for (const auto& Zone : Zones)
@@ -577,7 +576,36 @@ FMaxNavPolicy FMaxNavSnapshot::Resolve(FVector P) const
 	return Policy;
 }
 
-void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent, const FMaxAreaMask& Areas,
+uint32 FMaxNavGraph::GetLinkSignature(UWorld& World, int32 Agent)
+{
+	uint32 Signature = 0;
+	for (TActorIterator<ANavLinkProxy> It(&World); It; ++It)
+	{
+		const FTransform Transform = It->GetActorTransform();
+		auto Include = [&](const FNavigationLink& Link)
+		{
+			if (Link.SupportedAgents.Contains(Agent))
+			{
+				Signature = HashCombineFast(Signature, GetTypeHash(Transform.TransformPosition(Link.Left)));
+				Signature = HashCombineFast(Signature, GetTypeHash(Transform.TransformPosition(Link.Right)));
+				Signature = HashCombineFast(Signature, uint32(Link.Direction));
+				Signature = HashCombineFast(Signature, PointerHash(Link.GetAreaClass()));
+			}
+		};
+		for (const auto& Simple : It->PointLinks)
+		{
+			Include(Simple);
+		}
+		if (auto* SmartLink = It->GetSmartLinkComp(); It->bSmartLinkIsRelevant && SmartLink && SmartLink->IsEnabled())
+		{
+			Signature = HashCombineFast(Signature, GetTypeHash(SmartLink->GetId()));
+			Include(SmartLink->GetLinkModifier());
+		}
+	}
+	return Signature;
+}
+
+void FMaxNavGraph::Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent,
                             TConstArrayView<TWeakObjectPtr<ULevel>> Fragments, AMaxNavigationData* Provider)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_PublishGraph);
@@ -589,8 +617,9 @@ void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Sourc
 	StartRadius = Settings->FallbackSearchRadius;
 	GoalRadius = Settings->GoalSearchRadius;
 	Height = Settings->FallbackHeight;
-	Mask = Areas;
+	Lift = Settings->ProbeHeight;
 	AgentIndex = Agent;
+	LinkSignature = GetLinkSignature(World, Agent);
 	DefaultPolicy.Mode = Source && Source->HasGraph() ? (Source->NavigationMode == EMaxRouteMode::Inherit ? Settings->Mode : Source->NavigationMode) : EMaxRouteMode::Recast;
 	DefaultPolicy.Priority = Source && Source->HybridPriority != EMaxRoutePriority::Inherit ? Source->HybridPriority : Settings->Priority;
 	for (TActorIterator<AMaxNavigationVolume> It(&World); It; ++It)
@@ -654,14 +683,12 @@ void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Sourc
 	{
 		Rules = Provider->BuildAnchorRules(Nodes, Groups);
 	}
-	auto& G = Graph;
 	TMap<const UMaxNavPointBase*, int32> Indices;
-	G.Nodes.resize(Nodes.Num());
+	Outgoing.SetNum(Nodes.Num());
 	for (int32 I = 0; I < Nodes.Num(); ++I)
 	{
 		const auto* Node = Nodes[I].Get();
 		const FVector V = Positions[I];
-		G.Nodes[I].Feet = {V.X, V.Y, V.Z};
 		Cells.FindOrAdd(Cell(V)).Add(I);
 		Indices.Add(Node, I);
 		if (!Node->Address.IsNone())
@@ -672,8 +699,7 @@ void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Sourc
 	}
 	auto Edge = [&](int32 A, int32 B)
 	{
-		const bool Blocked = Mask.Test(Positions[A], Positions[B], false);
-		G.Nodes[A].Edges.push_back({B, Blocked ? 1 : 0});
+		Outgoing[A].Add(FEdge{B});
 	};
 	for (int32 I = 0; I < Nodes.Num(); ++I)
 	{
@@ -731,15 +757,13 @@ void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Sourc
 				if (Area && Area->IsChildOf(UNavArea::StaticClass()))
 				{
 					auto* Region = Area->GetDefaultObject<UNavArea>();
-					auto& E = G.Nodes[X].Edges.back();
+					auto& E = Outgoing[X].Last();
 					E.AreaId = Provider ? Provider->GetAreaID(Area) : INDEX_NONE;
 					E.Flags = Region->GetAreaFlags();
-					E.Penalty = FMath::Max(0.f, Region->DefaultCost - 1.f);
-					E.Entry = FMath::Max(0.f, Region->GetFixedAreaEnteringCost());
 				}
 				if (Component)
 				{
-					G.Nodes[X].Edges.back().Link = LinkIds.Add(Component->GetId());
+					Outgoing[X].Last().Link = LinkIds.Add(Component->GetId());
 					LinkOwners.Add(Component);
 					Smart.Add(FIntPoint(X, Y), Component->GetId());
 				}
@@ -772,5 +796,5 @@ void FMaxNavSnapshot::Build(UWorld& World, const UMaxNavigationSourceData* Sourc
 			}
 		}
 	}
-	G.Index();
+	IndexConnections();
 }

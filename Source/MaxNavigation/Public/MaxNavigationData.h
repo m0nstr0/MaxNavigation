@@ -1,11 +1,11 @@
 #pragma once
 
 #include "NavMesh/RecastNavMesh.h"
-#include "MaxNavObstacles.h"
 #include "MaxNavQuery.h"
 #include "MaxNavigationData.generated.h"
 
-struct FMaxNavSnapshot;
+struct FMaxNavGraph;
+struct FMaxNavAreaData;
 
 /** Path owned by UE. A graph path intentionally has no simulated polygon corridor. */
 struct MAXNAVIGATION_API FMaxNavigationPath : FNavigationPath
@@ -64,7 +64,9 @@ public:
 
 	/** Publish a new immutable graph after an edit or an area change. */
 	void RefreshGraph(bool bForce = false);
-	FMaxNavAreas Areas;
+	static AMaxNavigationData* ForAgent(UWorld* World, int32 AgentIndex = INDEX_NONE);
+	bool IsBlocked(FVector Start, FVector End, bool bLeaving, FSharedConstNavQueryFilter Filter = nullptr) const;
+	void ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const;
 
 	/** Direct call into the engine implementation, avoiding recursive hybrid dispatch. */
 	static FPathFindingResult SearchSurface(const FNavAgentProperties& Agent, const FPathFindingQuery& Query);
@@ -130,16 +132,18 @@ protected:
 	virtual TSharedPtr<const IMaxNavAnchors, ESPMode::ThreadSafe> BuildAnchorRules(TConstArrayView<TObjectPtr<UMaxNavPointBase>> Nodes, TArray<int32>& Groups) { return {}; }
 
 private:
-	friend struct FMaxNavSnapshot;
+	friend struct FMaxNavGraph;
 	friend class FMaxNavRoutePlanner;
 	uint32 Revision = 0;
 	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> ActiveHazards;
 
 	/** Pin the current version for a query without keeping the publication lock during search. */
-	TSharedPtr<const FMaxNavSnapshot, ESPMode::ThreadSafe> Read() const;
+	TSharedPtr<const FMaxNavGraph, ESPMode::ThreadSafe> Read(TSharedPtr<const FMaxNavAreaData>* OutAreas = nullptr) const;
+	void Publish(bool bForce, const FBox& Dirty);
+	TSharedPtr<const FMaxNavAreaData> AreaData;
 	/** Only the game thread reads level objects. Worker queries pin immutable positions and edges. */
 	TArray<TWeakObjectPtr<ULevel>> Fragments;
 	bool bGraphOnly = false;
 	mutable FRWLock GraphLock;
-	TSharedPtr<const FMaxNavSnapshot, ESPMode::ThreadSafe> Published;
+	TSharedPtr<const FMaxNavGraph, ESPMode::ThreadSafe> Published;
 };

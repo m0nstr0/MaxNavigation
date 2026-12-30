@@ -87,7 +87,7 @@ FText UMaxNavEditorTools::Review()
 	}
 	if (Graph && !Cast<UMaxNavigationSystem>(System))
 	{
-		Text += TEXT("\nSave and reopen to activate. Explicit overrides and existing providers take precedence.");
+		Text += TEXT("\nCheck Engine.NavigationSystemClassName in DefaultEngine.ini and the world override. Restart UE after configuration changes.");
 	}
 	return FText::FromString(Text);
 }

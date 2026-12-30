@@ -5,7 +5,7 @@
 #include "AIController.h"
 #include "Navigation/PathFollowingComponent.h"
 #include "MaxNavQuery.h"
-#include "MaxNavObstacles.h"
+#include "MaxNavigationData.h"
 #if WITH_GAMEPLAY_DEBUGGER
 #include "GameplayDebugger.h"
 #include "GameplayDebuggerCategory.h"
@@ -33,8 +33,8 @@ public:
 			AddTextLine(FString::Printf(TEXT("%s  move %u  segment %d  status %d"), *Pawn->GetName(), uint32(Follow->GetCurrentRequestId()), Follow->GetCurrentPathIndex(), int32(Follow->GetStatus())));
 		}
 		const auto Policy = FMaxNavRoutePlanner::Resolve(*Pawn->GetWorld(), Pawn->GetNavAgentLocation());
-		const auto* Areas = FMaxNavAreas::Get(Pawn->GetWorld());
-		AddTextLine(FString::Printf(TEXT("%s / %s  volume %s  revision %u"), *UEnum::GetValueAsString(Policy.Mode), *UEnum::GetValueAsString(Policy.Priority), *GetNameSafe(Policy.Region), Areas ? Areas->Revision() : 0));
+		const auto* Areas = AMaxNavigationData::ForAgent(Pawn->GetWorld());
+		AddTextLine(FString::Printf(TEXT("%s / %s  volume %s  revision %u"), *UEnum::GetValueAsString(Policy.Mode), *UEnum::GetValueAsString(Policy.Priority), *GetNameSafe(Policy.Region), Areas ? Areas->GetLinkRevision() : 0));
 		if (Follow && Follow->GetPath().IsValid())
 		{
 			const auto Path = Follow->GetPath();
@@ -112,7 +112,7 @@ void MaxNavDisplay::Visit(UWorld& Context, FVector Eye, FLine Line)
 	const auto* Config = GetDefault<UMaxNavProjectSettings>();
 	const FVector Lift(0, 0, 12);
 	const float Floor = NavFloor.GetValueOnGameThread();
-	const auto* Areas = FMaxNavAreas::Get(World);
+	const auto* Areas = AMaxNavigationData::ForAgent(World);
 	auto Box = [&](const FBox& Bounds, FLinearColor Color)
 	{
 		if (!Bounds.IsValid || (Config->DrawDistance > 0 && Bounds.ComputeSquaredDistanceToPoint(Eye) > FMath::Square(Config->DrawDistance)) ||
@@ -192,7 +192,7 @@ void MaxNavDisplay::Visit(UWorld& Context, FVector Eye, FLine Line)
 		{
 			if (Q)
 			{
-				const bool Hard = Areas && Areas->Test(Node->Location, Q->Location, false);
+				const bool Hard = Areas && Areas->IsBlocked(Node->Location, Q->Location, false);
 				Line(A, Q->Location + Lift, Hard ? FLinearColor::Red : Q->Links.Contains(Node) ? FLinearColor(0, .5f, .7f)
 				                                                                               : FLinearColor::Yellow,
 				     true);
@@ -218,13 +218,11 @@ public:
 		IGameplayDebugger::Get().RegisterCategory(TEXT("MaxNavigation"), IGameplayDebugger::FOnGetCategory::CreateStatic(&FMaxNavigationCategory::Make));
 		IGameplayDebugger::Get().NotifyCategoriesChanged();
 #endif
-		Hook = FWorldDelegates::OnPreWorldInitialization.AddStatic(&UMaxNavigationSystem::Prepare);
 		Drawing = UDebugDrawService::Register(TEXT("Navigation"), FDebugDrawDelegate::CreateStatic(&DrawNavigation));
 	}
 
 	virtual void ShutdownModule() override
 	{
-		FWorldDelegates::OnPreWorldInitialization.Remove(Hook);
 		UDebugDrawService::Unregister(Drawing);
 #if WITH_GAMEPLAY_DEBUGGER
 		if (IGameplayDebugger::IsAvailable())
@@ -236,7 +234,6 @@ public:
 	}
 
 private:
-	FDelegateHandle Hook;
 	FDelegateHandle Drawing;
 };
 IMPLEMENT_MODULE(FMaxNavigationPluginModule, MaxNavigation)

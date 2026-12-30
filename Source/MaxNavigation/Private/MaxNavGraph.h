@@ -1,11 +1,10 @@
 #pragma once
 
-#include "MaxDirectedGraph.h"
 #include "MaxNavQuery.h"
-#include "MaxNavObstacles.h"
+#include "MaxNavAreaData.h"
 
 /** Immutable per-agent graph. Built on the game thread and shared by synchronous and worker searches. */
-struct FMaxNavSnapshot
+struct FMaxNavGraph
 {
 	struct FPortal
 	{
@@ -33,8 +32,32 @@ struct FMaxNavSnapshot
 
 	FMaxNavPolicy DefaultPolicy;
 	TArray<FZone> Zones;
-	FMaxAreaMask Mask;
-	MaxAIN::FGraph Graph;
+	/** FGraphAStar uses the upper half of the reference range for reverse searches. */
+	using FNodeRef = int32;
+	struct FEdge
+	{
+		int32 To;
+		int32 Link = INDEX_NONE;
+		int32 AreaId = INDEX_NONE;
+		uint16 Flags = 0;
+	};
+
+	TArray<TArray<FEdge>> Outgoing;
+	TArray<TArray<FEdge>> Incoming;
+	TArray<int32> Components;
+	TArray<TBitArray<>> Reach;
+
+	bool IsValidRef(int32 Ref) const { return Ref >= 0 && Ref < 2 * Positions.Num(); }
+	int32 Index(int32 Ref) const { return Ref < Positions.Num() ? Ref : Ref - Positions.Num(); }
+	const TArray<FEdge>& Edges(int32 Ref) const { return Ref < Positions.Num() ? Outgoing[Ref] : Incoming[Index(Ref)]; }
+	int32 GetNeighbourCount(int32 Ref) const { return Edges(Ref).Num(); }
+	int32 GetNeighbour(int32 Ref, int32 K) const { return Edges(Ref)[K].To + (Ref >= Positions.Num() ? Positions.Num() : 0); }
+	void IndexConnections();
+	bool CanReach(int32 From, int32 To) const
+	{
+		return Components.IsValidIndex(From) && Components.IsValidIndex(To) && Reach[Components[From]][Components[To]];
+	}
+	double Lift = 0.;
 	TArray<FVector> Positions;
 	TMap<FIntVector, TArray<int32>> Cells;
 	TMap<FName, int32> Addresses;
@@ -54,13 +77,16 @@ struct FMaxNavSnapshot
 	double Height = 0.;
 	int32 AgentIndex = 0;
 	bool bHasLinks = false;
+	uint32 LinkSignature = 0;
+	/** Detect edits to simple and smart links without rebuilding topology on ordinary obstacle changes. */
+	static uint32 GetLinkSignature(UWorld& World, int32 Agent);
 
-	void Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent, const FMaxAreaMask& Areas,
+	void Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent,
 	           TConstArrayView<TWeakObjectPtr<ULevel>> Fragments = {}, AMaxNavigationData* Provider = nullptr);
 	void DeniedLinks(const UObject* Owner, TSet<int32>& Out) const;
-	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World) const;
+	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas) const;
 	int32 Closest(FVector P, FVector Extent, FName Exact = NAME_None) const;
-	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
+	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavAreaData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
 	FMaxNavPolicy Resolve(FVector P) const;
 	static FIntVector Cell(FVector P);
 };

@@ -1,6 +1,7 @@
 #include "MaxNavigationData.h"
-#include "MaxNavSnapshot.h"
+#include "MaxNavGraph.h"
 #include "MaxNavigationSystem.h"
+#include "MaxNavProjectSettings.h"
 #include "NavMesh/RecastNavMeshGenerator.h"
 #include "EngineUtils.h"
 #include "Engine/Level.h"
@@ -32,7 +33,8 @@ FName AMaxNavigationData::GetPointAddress(NavNodeRef Ref) const
 void AMaxNavigationData::GetReachablePoints(FVector Feet, const UObject* Querier, FSharedConstNavQueryFilter Filter, TSet<FName>& Out) const
 {
 	Out.Reset();
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	if (View)
 	{
 		TSet<int32> Denied;
@@ -44,7 +46,7 @@ void AMaxNavigationData::GetReachablePoints(FVector Feet, const UObject* Querier
 		{
 			Request.Hazards = MakeArrayView(*Hazards);
 		}
-		const auto Seen = View->Reachable(Request, GetWorld());
+		const auto Seen = View->Reachable(Request, GetWorld(), *Modifiers);
 		for (TConstSetBitIterator<> It(Seen); It; ++It)
 		{
 			Out.Add(View->Names[It.GetIndex()]);
@@ -80,7 +82,7 @@ void AMaxNavigationData::UpdateHazards(TArray<FSphere> NewHazards)
 			bool Dirty = Route->Info.bDanger || Route->IsPartial();
 			for (int32 I = Route->FirstRemainingSegment + 1; I < Steps.Num() && !Dirty; ++I)
 			{
-				const FVector Lift(0, 0, Areas.Snapshot().Lift);
+				const FVector Lift(0, 0, GetDefault<UMaxNavProjectSettings>()->ProbeHeight);
 				Dirty = Zones->ContainsByPredicate([&](const FSphere& H)
 				{
 					return FMath::PointDistToSegmentSquared(H.Center, Steps[I-1].Location + Lift, Steps[I].Location + Lift) < FMath::Square(H.W);
@@ -148,6 +150,9 @@ private:
 
 AMaxNavigationData::AMaxNavigationData(const FObjectInitializer& Init) : Super(Init)
 {
+	// A static Recast provider lets UE discard the navigation octree in game worlds.
+	// Keep only dynamic modifiers for graph routing without enabling runtime geometry builds.
+	RuntimeGeneration = ERuntimeGenerationType::DynamicModifiersOnly;
 	if (!IsTemplate())
 	{
 		FindPathImplementation = &Search;
@@ -228,69 +233,88 @@ bool AMaxNavigationData::NeedsRebuild() const
 	return GetWorld() && UMaxNavigationSystem::UsesSurface(*GetWorld(), INDEX_NONE) && Super::NeedsRebuild();
 }
 
-TSharedPtr<const FMaxNavSnapshot, ESPMode::ThreadSafe> AMaxNavigationData::Read() const
+AMaxNavigationData* AMaxNavigationData::ForAgent(UWorld* World, int32 AgentIndex)
+{
+	auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!Nav)
+	{
+		return nullptr;
+	}
+	auto* Owner = Cast<AMaxNavigationData>(Nav->GetSupportedAgents().IsValidIndex(AgentIndex)
+	                                           ? Nav->GetNavDataForProps(Nav->GetSupportedAgents()[AgentIndex])
+	                                           : Nav->GetDefaultNavDataInstance(FNavigationSystem::DontCreate));
+	return Owner;
+}
+
+bool AMaxNavigationData::IsBlocked(FVector Start, FVector End, bool bLeaving, FSharedConstNavQueryFilter Filter) const
+{
+	TSharedPtr<const FMaxNavAreaData> Data;
+	Read(&Data);
+	return Data && FMaxGraphQueryFilter(*Data, Filter).Blocked(Start, End, bLeaving);
+}
+
+void AMaxNavigationData::ForEachArea(TFunctionRef<void(const FBox&, bool)> Visitor) const
+{
+	TSharedPtr<const FMaxNavAreaData> Data;
+	Read(&Data);
+	if (Data)
+	{
+		for (int32 I = 0; I < Data->Areas.Num(); ++I)
+		{
+			Visitor(Data->Areas[I].GetBounds(), Data->Bindings[I].bHard);
+		}
+	}
+}
+
+TSharedPtr<const FMaxNavGraph, ESPMode::ThreadSafe> AMaxNavigationData::Read(TSharedPtr<const FMaxNavAreaData>* OutAreas) const
 {
 	FReadScopeLock Guard(GraphLock);
+	if (OutAreas)
+	{
+		*OutAreas = AreaData;
+	}
 	return Published;
 }
 
 void AMaxNavigationData::RefreshGraph(bool bForce)
 {
-	auto* World = GetWorld();
+	Publish(bForce, FBox(ForceInit));
+}
+
+void AMaxNavigationData::Publish(bool bForce, const FBox& Dirty)
+{
+	check(IsInGameThread());
+	UWorld* World = GetWorld();
 	auto* System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
 	if (!World || !System || World->bIsTearingDown)
 	{
 		return;
 	}
-	const uint32 Old = Areas.Revision();
-	Areas.Refresh(*this);
-	const auto Current = Read();
-	if (!bForce && Current && !Current->bHasLinks && Old == Areas.Revision() && !TActorIterator<ANavLinkProxy>(World))
+	TSharedPtr<const FMaxNavAreaData> BeforeAreas;
+	const auto Current = Read(&BeforeAreas);
+	auto Next = Current;
+	if (!bForce && Current && Current->LinkSignature != FMaxNavGraph::GetLinkSignature(*World, Current->AgentIndex))
+	{
+		bForce = true;
+	}
+	if (bForce || !Current)
+	{
+		auto Built = MakeShared<FMaxNavGraph>();
+		Built->Build(*World, UMaxNavigationSourceData::Find(World), FMath::Max(0, System->GetSupportedAgentIndex(this)), Fragments, this);
+		Next = Built;
+	}
+	const bool bRegional = !bForce && BeforeAreas && Dirty.IsValid;
+	const FBox Bounds = Next->Bounds.IsValid ? Next->Bounds.ExpandBy(1500.) : FBox(ForceInit);
+	if (bRegional && (!Bounds.IsValid || !Bounds.Intersect(Dirty)))
 	{
 		return;
 	}
-	auto Next = MakeShared<FMaxNavSnapshot, ESPMode::ThreadSafe>();
-	if (!bForce && Current && !Current->bHasLinks && !TActorIterator<ANavLinkProxy>(World))
-	{
-		// Modifier changes never alter connectivity. Reuse the spatial index and directed reachability.
-		*Next = *Current;
-		FBox Dirty(ForceInit);
-		for (const auto& Before : Current->Mask.Regions)
-		{
-			if (!Areas.Snapshot().Regions.Contains(Before))
-			{
-				Dirty += Before.Bounds;
-			}
-		}
-		Next->Mask = Areas.Snapshot();
-		for (const auto& After : Next->Mask.Regions)
-		{
-			if (!Current->Mask.Regions.Contains(After))
-			{
-				Dirty += After.Bounds;
-			}
-		}
-		Dirty = Dirty.ExpandBy(Next->Mask.Radius + Next->Mask.Lift);
-		for (int32 I = 0; I < Next->Positions.Num(); ++I)
-		{
-			for (auto& Edge : Next->Graph.Nodes[I].Edges)
-			{
-				const auto Start = Next->Positions[I];
-				const auto End = Next->Positions[Edge.To];
-				if (Dirty.IsInsideOrOn(Start) || Dirty.IsInsideOrOn(End) || FMath::LineBoxIntersection(Dirty, Start, End, End - Start))
-				{
-					Edge.Hard = Next->Mask.Test(Start, End, false) ? 1 : 0;
-				}
-			}
-		}
-	}
-	else
-	{
-		Next->Build(*World, UMaxNavigationSourceData::Find(World), FMath::Max(0, System->GetSupportedAgentIndex(this)), Areas.Snapshot(), Fragments, this);
-	}
+	auto AfterAreas = MakeShared<FMaxNavAreaData>();
+	AfterAreas->Gather(*this, bRegional ? Dirty : Bounds, bRegional ? BeforeAreas.Get() : nullptr, Next->Positions);
 	{
 		FWriteScopeLock Guard(GraphLock);
 		Published = Next;
+		AreaData = AfterAreas;
 		++Revision;
 	}
 	if (!Current)
@@ -309,14 +333,15 @@ void AMaxNavigationData::RefreshGraph(bool bForce)
 			}
 			const auto& Steps = Path->GetPathPoints();
 			const auto* Route = Path->CastPath<FMaxNavigationPath>();
-			const FMaxTraversalCosts Costs(Path->GetFilter());
+			const FMaxGraphQueryFilter OldQuery(*BeforeAreas, Path->GetFilter());
+			const FMaxGraphQueryFilter NewQuery(*AfterAreas, Path->GetFilter());
 			for (int32 I = Route->FirstRemainingSegment + 1; I < Steps.Num(); ++I)
 			{
 				const FVector Start = Steps[I-1].Location;
 				const FVector End = Steps[I].Location;
 				double Before = 0., After = 0.;
-				const bool WasClosed = Current->Mask.Test(Start, End, I == 1, &Before, &Costs);
-				const bool Closed = Next->Mask.Test(Start, End, I == 1, &After, &Costs);
+				const bool WasClosed = OldQuery.Blocked(Start, End, I == 1, &Before);
+				const bool Closed = NewQuery.Blocked(Start, End, I == 1, &After);
 				if (bForce || Path->IsPartial() || Closed != WasClosed || !FMath::IsNearlyEqual(Before, After) ||
 				    (Steps[I - 1].CustomNavLinkId.IsValid() && !Next->Smart.FindKey(Steps[I - 1].CustomNavLinkId)))
 				{
@@ -337,7 +362,12 @@ void AMaxNavigationData::RebuildDirtyAreas(const TArray<FNavigationDirtyArea>& D
 	Super::RebuildDirtyAreas(DirtyAreas);
 	if (!DirtyAreas.IsEmpty())
 	{
-		RefreshGraph();
+		FBox Bounds(ForceInit);
+		for (const auto& Area : DirtyAreas)
+		{
+			Bounds += Area.Bounds;
+		}
+		Publish(false, Bounds);
 	}
 }
 
@@ -350,7 +380,8 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_FindPath);
 	const auto* Self = Cast<AMaxNavigationData>(Query.NavData.Get());
-	const auto View = Self ? Self->Read() : nullptr;
+	TSharedPtr<const FMaxNavAreaData> Data;
+	const auto View = Self ? Self->Read(&Data) : nullptr;
 	if (!View)
 	{
 		return ENavigationQueryResult::Error;
@@ -368,6 +399,8 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 	auto* Intent = Query.PathInstanceToFill ? Query.PathInstanceToFill->CastPath<FMaxNavigationPath>() : nullptr;
 	FMaxNavRequest Request{Query.StartLocation, Query.EndLocation, Intent ? Intent->Exact : NAME_None, 5., View->AgentIndex,
 	                      !!Query.bAllowPartialPaths, World ? Query.Owner.Get() : nullptr, Intent ? Intent->MoveId : 0, Query.QueryFilter};
+	Request.CostLimit = Query.CostLimit;
+	const FMaxGraphQueryFilter Limit(*Data, Query.QueryFilter);
 	if (Intent)
 	{
 		Request.Deferred = Intent->Deferred;
@@ -397,7 +430,7 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 		Request.Hazards = MakeArrayView(*Hazards);
 	}
 	auto Graph = [&](const FMaxNavRequest& Part)
-	{ return View->Route(Part, World); };
+	{ return View->Route(Part, World, *Data); };
 	FMaxNavResult Answer;
 	if (World && !View->bStreaming)
 	{
@@ -411,7 +444,7 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 			{
 				const FVector A = Result.Points[I - 1].Location;
 				const FVector B = Result.Points[I].Location;
-				if (View->Mask.Test(A, B, I == 1))
+				if (Limit.Blocked(A, B, I == 1))
 				{
 					return {};
 				}
@@ -457,20 +490,40 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 		Answer = FMaxNavRoutePlanner::Select(Policy, Request, Points, Surface);
 		if (!Answer.bComplete && !View->Handoffs.IsEmpty())
 		{
-			TArray<FMaxNavSnapshot::FPortal> Portals;
+			TArray<FMaxNavGraph::FPortal> Portals;
 			for (auto Portal : View->Handoffs)
 			{
 				FNavLocation Floor;
 				if (Self->ARecastNavMesh::ProjectPoint(Portal.Floor, Floor, FVector(32, 32, 40), Query.QueryFilter, nullptr) &&
 				    FMath::Abs(Floor.Location.Z - Portal.Location.Z) < 45. &&
 				    FVector::DistSquared2D(Floor.Location, Portal.Location) <= FMath::Square(150.) &&
-				    !View->Mask.Test(Portal.Location, Floor.Location, false))
+				    !Limit.Blocked(Portal.Location, Floor.Location, false))
 				{
 					Portal.Floor = Floor.Location;
 					Portals.Add(Portal);
 				}
 			}
-			Answer = FMaxNavSnapshot::Compose(Request, Policy, MoveTemp(Answer), Portals, Points, Surface);
+			Answer = FMaxNavGraph::Compose(Request, Policy, MoveTemp(Answer), Portals, Points, Surface);
+		}
+	}
+	// A worker may finish after a level streamed out or a door changed during the search.
+	if (!World)
+	{
+		FReadScopeLock Guard(Self->GraphLock);
+		if (View != Self->Published || Hazards != Self->ActiveHazards)
+		{
+			return Out;
+		}
+		if (Data != Self->AreaData)
+		{
+			const FMaxGraphQueryFilter Latest(*Self->AreaData, Query.QueryFilter);
+			for (int32 I = 1; I < Answer.Points.Num(); ++I)
+			{
+				if (Latest.Blocked(Answer.Points[I-1].Location, Answer.Points[I].Location, I == 1))
+				{
+					return Out;
+				}
+			}
 		}
 	}
 	if (Intent)
@@ -550,13 +603,14 @@ bool AMaxNavigationData::Ray(const ANavigationData* Data, const FVector& A, cons
                              FNavigationRaycastAdditionalResults* Extra, FSharedConstNavQueryFilter Filter, const UObject* Querier)
 {
 	const auto* Self = CastChecked<AMaxNavigationData>(Data);
-	const auto View = Self->Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Self->Read(&Modifiers);
 	if (!View || View->Resolve(A).Mode == EMaxRouteMode::Recast)
 	{
 		return NavMeshRaycast(Data, A, B, Hit, Extra, Filter, Querier);
 	}
-	const FMaxTraversalCosts Costs(Filter);
-	const bool Blocked = View->Mask.Test(A, B, true, nullptr, &Costs);
+	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
+	const bool Blocked = Limit.Blocked(A, B, true);
 	Hit = Blocked ? A : B;
 	return Blocked;
 }
@@ -574,18 +628,19 @@ void AMaxNavigationData::BatchRaycast(TArray<FNavigationRaycastWork>& Workload, 
 
 FNavLocation AMaxNavigationData::GetRandomPoint(FSharedConstNavQueryFilter Filter, const UObject* Querier) const
 {
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	if (!View || View->Positions.IsEmpty() || View->DefaultPolicy.Mode == EMaxRouteMode::Recast)
 	{
 		return Super::GetRandomPoint(Filter, Querier);
 	}
-	const FMaxTraversalCosts Costs(Filter);
+	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
 	int32 Count = 0;
 	FNavLocation Result;
 	for (int32 I = 0; I < View->Positions.Num(); ++I)
 	{
 		const FVector P = View->Positions[I];
-		if (View->Resolve(P).Mode != EMaxRouteMode::Recast && !View->Mask.Test(P, P, false, nullptr, &Costs) && !FMath::RandHelper(++Count))
+		if (View->Resolve(P).Mode != EMaxRouteMode::Recast && !Limit.Blocked(P, P, false) && !FMath::RandHelper(++Count))
 		{
 			Result = FNavLocation(P, I + 1);
 		}
@@ -595,7 +650,8 @@ FNavLocation AMaxNavigationData::GetRandomPoint(FSharedConstNavQueryFilter Filte
 
 bool AMaxNavigationData::GetRandomReachablePointInRadius(const FVector& Origin, float Radius, FNavLocation& OutResult, FSharedConstNavQueryFilter Filter, const UObject* Querier) const
 {
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	if (!View || View->Resolve(Origin).Mode == EMaxRouteMode::Recast)
 	{
 		return Super::GetRandomReachablePointInRadius(Origin, Radius, OutResult, Filter, Querier);
@@ -616,14 +672,14 @@ bool AMaxNavigationData::GetRandomReachablePointInRadius(const FVector& Origin, 
 	{
 		Request.Hazards = MakeArrayView(*Hazards);
 	}
-	const auto Reachable = View->Reachable(Request, IsInGameThread() ? GetWorld() : nullptr);
-	const FMaxTraversalCosts Costs(Filter);
+	const auto Reachable = View->Reachable(Request, IsInGameThread() ? GetWorld() : nullptr, *Modifiers);
+	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
 	int32 Count = 0;
 	for (int32 I = 0; I < View->Positions.Num(); ++I)
 	{
 		if (Reachable[I] && FVector::DistSquared(Origin, View->Positions[I]) <= FMath::Square(Radius) &&
 		    View->Resolve(View->Positions[I]).Mode != EMaxRouteMode::Recast &&
-		    !View->Mask.Test(View->Positions[I], View->Positions[I], false, nullptr, &Costs) && !FMath::RandHelper(++Count))
+		    !Limit.Blocked(View->Positions[I], View->Positions[I], false) && !FMath::RandHelper(++Count))
 		{
 			OutResult = FNavLocation(View->Positions[I], I + 1);
 		}
@@ -633,17 +689,18 @@ bool AMaxNavigationData::GetRandomReachablePointInRadius(const FVector& Origin, 
 
 bool AMaxNavigationData::GetRandomPointInNavigableRadius(const FVector& Origin, float Radius, FNavLocation& OutResult, FSharedConstNavQueryFilter Filter, const UObject* Querier) const
 {
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	if (!View || View->Resolve(Origin).Mode == EMaxRouteMode::Recast)
 	{
 		return Super::GetRandomPointInNavigableRadius(Origin, Radius, OutResult, Filter, Querier);
 	}
-	const FMaxTraversalCosts Costs(Filter);
+	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
 	int32 Count = 0;
 	for (int32 I = 0; I < View->Positions.Num(); ++I)
 	{
 		if (FVector::DistSquared(Origin, View->Positions[I]) <= FMath::Square(Radius) &&
-		    View->Resolve(View->Positions[I]).Mode != EMaxRouteMode::Recast && !View->Mask.Test(View->Positions[I], View->Positions[I], false, nullptr, &Costs) && !FMath::RandHelper(++Count))
+		    View->Resolve(View->Positions[I]).Mode != EMaxRouteMode::Recast && !Limit.Blocked(View->Positions[I], View->Positions[I], false) && !FMath::RandHelper(++Count))
 		{
 			OutResult = FNavLocation(View->Positions[I], I + 1);
 		}
@@ -653,7 +710,8 @@ bool AMaxNavigationData::GetRandomPointInNavigableRadius(const FVector& Origin, 
 
 bool AMaxNavigationData::ProjectPoint(const FVector& Point, FNavLocation& OutLocation, const FVector& Extent, FSharedConstNavQueryFilter Filter, const UObject* Querier) const
 {
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	const auto Policy = View ? View->Resolve(Point) : FMaxNavPolicy{};
 	auto Surface = [&]()
 	{ return Super::ProjectPoint(Point, OutLocation, Extent, Filter, Querier); };
@@ -667,8 +725,8 @@ bool AMaxNavigationData::ProjectPoint(const FVector& Point, FNavLocation& OutLoc
 		return true;
 	}
 	const int32 Index = View->Closest(Point, Extent);
-	const FMaxTraversalCosts Costs(Filter);
-	if (Index < 0 || View->Mask.Test(View->Positions[Index], View->Positions[Index], false, nullptr, &Costs))
+	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
+	if (Index < 0 || Limit.Blocked(View->Positions[Index], View->Positions[Index], false))
 	{
 		return Hybrid && Policy.Priority != EMaxRoutePriority::RecastFirst && Surface();
 	}
@@ -717,7 +775,8 @@ ENavigationQueryResult::Type AMaxNavigationData::CalcPathLengthAndCost(const FVe
 
 bool AMaxNavigationData::DoesNodeContainLocation(NavNodeRef NodeRef, const FVector& WorldSpaceLocation) const
 {
-	const auto View = Read();
+	TSharedPtr<const FMaxNavAreaData> Modifiers;
+	const auto View = Read(&Modifiers);
 	if (View && NodeRef > 0 && NodeRef <= NavNodeRef(View->Positions.Num()))
 	{
 		return View->Positions[NodeRef - 1].Equals(WorldSpaceLocation, 1.);

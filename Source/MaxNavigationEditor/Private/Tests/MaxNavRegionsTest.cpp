@@ -1,5 +1,4 @@
 #include "MaxNavQuery.h"
-#include "MaxNavObstacles.h"
 #include "ActorFactories/ActorFactory.h"
 #include "Builders/CubeBuilder.h"
 #include "Engine/World.h"
@@ -93,10 +92,8 @@ bool FMaxNavRegionsTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("One-way transition"), Route().bComplete);
 	Transition.bLeaveMesh = true;
 	TestTrue(TEXT("Reopened in reverse"), Route().bComplete);
-	FMaxAreaMask Mask;
 	const FVector Center = Node->Location + FVector(0, 0, 50);
-	Mask.Regions.Add({FBox::BuildAABB(Center, FVector(70)), 4900., 0.f, 0.f, true});
-	auto Blocked = [&](FVector A, FVector B, bool Leave){ return Mask.Test(A, B, Leave); };
+	auto Blocked = [&](FVector A, FVector B, bool) { return FMath::PointDistToSegmentSquared(Center, A, B) < 4900.; };
 	TestFalse(TEXT("Hard boundary blocks all providers"), FMaxNavRoutePlanner::FindWithProviders(*World, Q, Graph, Mesh, Blocked).bComplete);
 	World->DestroyWorld(false);
 	return true;

@@ -1,9 +1,11 @@
-#include "MaxNavSnapshot.h"
+#include "MaxNavGraph.h"
+#include "GraphAStar.h"
+#include "Algo/Reverse.h"
 #include "AI/Navigation/NavQueryFilter.h"
 #include "Engine/World.h"
 #include "NavLinkCustomComponent.h"
 
-void FMaxNavSnapshot::DeniedLinks(const UObject* Owner, TSet<int32>& Out) const
+void FMaxNavGraph::DeniedLinks(const UObject* Owner, TSet<int32>& Out) const
 {
 	check(IsInGameThread());
 	for (int32 I = 0; I < LinkOwners.Num(); ++I)
@@ -19,11 +21,11 @@ void FMaxNavSnapshot::DeniedLinks(const UObject* Owner, TSet<int32>& Out) const
 namespace
 {
 /** Query-local area overrides and endpoint selection. No writes to the published graph. */
-class FTraversal final : public MaxAIN::ITraversal
+class FWaypointQuery final : public FMaxGraphQueryFilter
 {
 public:
-	FTraversal(const FMaxNavSnapshot& Snapshot, const FMaxNavRequest& Request, UWorld* Scene)
-		: View(Snapshot), Q(Request), World(Scene), Lift(0, 0, Snapshot.Mask.Lift), Costs(Request.Filter)
+	FWaypointQuery(const FMaxNavGraph& Graph, const FMaxNavRequest& Request, UWorld* Scene, const FMaxNavAreaData& Data)
+		: FMaxGraphQueryFilter(Data, Request.Filter), View(Graph), Q(Request), World(Scene), Lift(0, 0, Graph.Lift)
 	{
 	}
 
@@ -35,30 +37,101 @@ public:
 		});
 	}
 
-	bool Dangerous(int From, int To) const override
+	int32 Ref(int32 I) const
 	{
-		return !Q.Hazards.IsEmpty() && Unsafe(View.Positions[From], View.Positions[To]);
+		return Filter && Filter->IsBacktrackingEnabled() ? I + View.Positions.Num() : I;
 	}
 
-	double Cost(int From, const MaxAIN::FEdge& Edge, double Distance) const override
+	bool Connected(int32 A, int32 B) const
 	{
-		if (Edge.Hard || (Veto && (*Veto)(View.Positions[From], View.Positions[Edge.To], false)) || (Edge.Link >= 0 && Q.DeniedLinks && Q.DeniedLinks->Contains(Edge.Link)))
-		{
-			return -1.;
-		}
-		double Multiplier = Edge.Penalty;
-		double Entry = Edge.Entry;
-		if (!Costs.Apply(Edge.AreaId, Edge.Flags, Multiplier, Entry))
-		{
-			return -1.;
-		}
-		double Penalty = 0.;
-		if (View.Mask.bHasWeightedAreas && View.Mask.Test(View.Positions[From], View.Positions[Edge.To], false, &Penalty, &Costs))
-		{
-			return -1.;
-		}
-		return Distance * (1. + Multiplier) + Entry + Penalty;
+		return Ref(A) == A ? View.CanReach(A, B) : View.CanReach(B, A);
 	}
+
+	double GetHeuristicScale() const { return Filter ? Filter->GetHeuristicScale() * MinimumCost : 1.; }
+	double GetHeuristicCost(int32 A, int32 B) const
+	{
+		return FVector::Distance(View.Positions[View.Index(A)], View.Positions[View.Index(B)]);
+	}
+	uint32 GetMaxSearchNodes() const { return Filter && !bFlood ? Filter->GetMaxSearchNodes() : MAX_uint32; }
+	double GetCostLimit() const { return Q.CostLimit; }
+	bool WantsPartialSolution() const { return Q.bAllowPartial; }
+	bool ShouldIncludeStartNodeInPath() const { return true; }
+
+	// A normal link and a smart link can connect the same two points. Retain the cheapest allowed one.
+	bool Evaluate(int32 From, int32 To, double& Best, int32& Link, FName* Barrier = nullptr) const
+	{
+		const FVector A = View.Positions[View.Index(From)];
+		const FVector B = View.Positions[View.Index(To)];
+		Best = TNumericLimits<double>::Max();
+		if (Veto && (*Veto)(A, B, false))
+		{
+			return false;
+		}
+		const FIntPoint Key(View.Index(From), View.Index(To));
+		if (!View.bHasLinks)
+		{
+			return !Blocked(A, B, false, &Best, Barrier, RECAST_DEFAULT_AREA, 0, false, Key);
+		}
+		for (const auto& Edge : View.Edges(From))
+		{
+			if (Edge.To != View.Index(To) || (Edge.Link >= 0 && Q.DeniedLinks && Q.DeniedLinks->Contains(Edge.Link)))
+			{
+				continue;
+			}
+			double Cost;
+			const bool bLink = Edge.AreaId != INDEX_NONE;
+			if (!Blocked(A, B, false, &Cost, Barrier, bLink ? Edge.AreaId : RECAST_DEFAULT_AREA, Edge.Flags, bLink, Key) && Cost < Best)
+			{
+				Best = Cost;
+				Link = Edge.Link;
+			}
+		}
+		return Best < TNumericLimits<double>::Max();
+	}
+
+	bool IsTraversalAllowed(int32 From, int32 To) const
+	{
+		int32 Link = INDEX_NONE;
+		FName Barrier;
+		if (!Evaluate(From, To, LastCost, Link, &Barrier))
+		{
+			if (!bFlood && GetHeuristicCost(From, Goal) < Nearest)
+			{
+				Nearest = GetHeuristicCost(From, Goal);
+				StoppedAt = From;
+				Reason = Barrier;
+			}
+			return false;
+		}
+		if (!bAllowDanger && Unsafe(View.Positions[View.Index(From)], View.Positions[View.Index(To)]))
+		{
+			bSkipped = true;
+			return false;
+		}
+		LastEdge = FIntPoint(From, To);
+		return true;
+	}
+
+	double GetTraversalCost(int32 From, int32 To) const
+	{
+		if (LastEdge != FIntPoint(From, To))
+		{
+			int32 Link = INDEX_NONE;
+			Evaluate(From, To, LastCost, Link);
+		}
+		return LastCost;
+	}
+
+	// State belongs to a single search pass, never to a graph shared by worker threads.
+	bool bAllowDanger = false;
+	bool bFlood = false;
+	int32 Goal = INDEX_NONE;
+	mutable double LastCost = 0.;
+	mutable FIntPoint LastEdge = FIntPoint(-1, -1);
+	mutable bool bSkipped = false;
+	mutable double Nearest = TNumericLimits<double>::Max();
+	mutable int32 StoppedAt = INDEX_NONE;
+	mutable FName Reason;
 
 	/** Geometry is probed on the game thread only. Both paths use the same area and hazard masks. */
 	bool Clear(FVector A, FVector B, bool Leaving = false) const
@@ -67,7 +140,7 @@ public:
 		{
 			return true;
 		}
-		if ((Veto && (*Veto)(A, B, Leaving)) || View.Mask.Test(A, B, Leaving, nullptr, &Costs))
+		if ((Veto && (*Veto)(A, B, Leaving)) || Blocked(A, B, Leaving))
 		{
 			return false;
 		}
@@ -103,7 +176,7 @@ public:
 			const FVector P = View.Positions[I];
 			const double D = FVector::DistSquared(Feet, P);
 			if (D <= 1. && (!Start || Q.Deferred.IsNone() || View.Names[I] != Q.Deferred) &&
-			    (!Start || !View.Mask.Test(Feet, P, false, nullptr, &Costs)))
+			    (!Start || !Blocked(Feet, P)))
 			{
 				return I;
 			}
@@ -111,7 +184,7 @@ public:
 			{
 				continue;
 			}
-			if (!Start && (D >= FMath::Square(Radius) || !View.Graph.CanReach(Source, I)))
+			if (!Start && (D >= FMath::Square(Radius) || !Connected(Source, I)))
 			{
 				continue;
 			}
@@ -132,7 +205,7 @@ public:
 				continue;
 			}
 			if ((!Escaping && Unsafe(Feet, View.Positions[I])) ||
-				(Start && ((!Q.Deferred.IsNone() && Q.Deferred == View.Names[I]) || View.Graph.Nodes[I].Edges.empty())))
+				(Start && ((!Q.Deferred.IsNone() && Q.Deferred == View.Names[I]) || View.Edges(Ref(I)).IsEmpty())))
 			{
 				if (Backup < 0)
 				{
@@ -145,35 +218,38 @@ public:
 		return Backup >= 0 || Start || Candidates.IsEmpty() ? Backup : Candidates[0].Index;
 	}
 
-	const FMaxNavSnapshot& View;
+	const FMaxNavGraph& View;
 	const FMaxNavRequest& Q;
 	UWorld* World;
 	FVector Lift;
-	FMaxTraversalCosts Costs;
 	const FMaxNavRoutePlanner::FBlocked* Veto = nullptr;
 };
 }
 
-TBitArray<> FMaxNavSnapshot::Reachable(const FMaxNavRequest& Q, UWorld* World) const
+TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas) const
 {
-	FTraversal Visit(*this, Q, World);
+	FWaypointQuery Visit(*this, Q, World, Areas);
 	TBitArray<> Out(false, Positions.Num());
 	const int32 A = Visit.Anchor(Q.Start);
 	if (A >= 0 && Visit.Clear(Q.Start, Positions[A], true))
 	{
-		const auto Seen = Graph.Flood(A, &Visit);
-		for (int32 I = 0; I < Positions.Num(); ++I)
+		Visit.bFlood = true;
+		Visit.bAllowDanger = true;
+		FGraphAStar<FMaxNavGraph> Search(*this);
+		Search.FloodFrom(Visit.Ref(A), Visit);
+		for (const auto& Node : Search.NodePool)
 		{
-			Out[I] = Seen[I] && !Visit.Dangerous(I, I);
+			const int32 I = Index(Node.NodeRef);
+			Out[I] = Node.TraversalCost < TNumericLimits<double>::Max() && !Visit.Unsafe(Positions[I], Positions[I]);
 		}
 	}
 	return Out;
 }
 
-FMaxNavResult FMaxNavSnapshot::Route(const FMaxNavRequest& Q, UWorld* World, const FMaxNavRoutePlanner::FBlocked* Veto) const
+FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const FMaxNavAreaData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto) const
 {
 	FMaxNavResult Result;
-	FTraversal Visit(*this, Q, World);
+	FWaypointQuery Visit(*this, Q, World, Areas);
 	Visit.Veto = Veto;
 	const int32 A = Visit.Anchor(Q.Start);
 	if (A < 0 || !Visit.Clear(Q.Start, Positions[A], true))
@@ -187,51 +263,104 @@ FMaxNavResult FMaxNavSnapshot::Route(const FMaxNavRequest& Q, UWorld* World, con
 		return Result;
 	}
 	Result.Info.Destination = Names[B];
-	const auto Path = Graph.Search(A, B, &Visit);
-	Result.Info.Visited = Path.Visited;
-	Result.Info.bDanger = Path.bDanger;
-	if (Path.BlockedFrom >= 0)
-	{
-		Mask.Test(Positions[Path.BlockedFrom], Positions[Path.BlockedTo], false, nullptr, &Visit.Costs, &Result.Info.Barrier);
-	}
-	if (Path.Nodes.empty())
+	if (!Visit.Connected(A, B))
 	{
 		return Result;
 	}
 
-	Result.Points.Emplace(Q.Start);
-	Result.CumulativeCosts.Add(0.);
-	const double Offset = FVector::Distance(Q.Start, Positions[A]);
-	for (int32 K = 0; K < int32(Path.Nodes.size()); ++K)
+	const int32 Start = Visit.Ref(A);
+	Visit.Goal = Visit.Ref(B);
+	Visit.bAllowDanger = Visit.Unsafe(Positions[A], Positions[A]) || Visit.Unsafe(Positions[B], Positions[B]);
+	FGraphAStar<FMaxNavGraph> Search(*this);
+	FMaxNavResult Prefix;
+	for (;;)
 	{
-		const int32 I = Path.Nodes[K];
-		const int32 Link = Path.IncomingLinks[K];
-		if (LinkIds.IsValidIndex(Link))
+		TArray<int32> Path;
+		const auto Status = Search.FindPath(Start, Visit.Goal, Visit, Path);
+		Result.Info.Visited += Search.NodePool.Num();
+		if (Status == EGraphAStarResult::InfiniteLoop || Status == EGraphAStarResult::SearchFail)
 		{
-			Result.Points.Last().CustomNavLinkId = LinkIds[Link];
+			return {};
 		}
-		if (!Result.Points.Last().Location.Equals(Positions[I], 1.))
+		Result.bComplete = !Path.IsEmpty() && Path.Last() == Visit.Goal;
+		if (!Result.bComplete && Visit.StoppedAt != INDEX_NONE)
 		{
-			Result.Points.Emplace(Positions[I]);
-			Result.CumulativeCosts.Add(Offset + Path.CumulativeCosts[K]);
+			// For a blocked door prefer the reachable approach to the rejected edge over a point behind a wall.
+			Result.Info.Barrier = Visit.Reason;
+			Path.Reset();
+			if (Q.bAllowPartial)
+			{
+				for (auto* Node = Search.NodePool.Find(Visit.StoppedAt); Node; )
+				{
+					Path.Add(Node->NodeRef);
+					Node = Node->ParentNodeIndex == INDEX_NONE ? nullptr : &Search.NodePool[Node->ParentNodeIndex];
+				}
+				Algo::Reverse(Path);
+			}
 		}
-		Result.Points.Last().NodeRef = NavNodeRef(I + 1);
+		if (!Result.bComplete && !Prefix.Points.IsEmpty())
+		{
+			return Prefix;
+		}
+		if (!Path.IsEmpty() && (Result.bComplete || Q.bAllowPartial))
+		{
+			Result.Info.bDanger = Visit.bAllowDanger;
+			Result.Points.Emplace(Q.Start);
+			Result.CumulativeCosts.Add(0.);
+			double Offset = 0.;
+			Visit.Blocked(Q.Start, Positions[A], true, &Offset);
+			for (int32 K = 0; K < Path.Num(); ++K)
+			{
+				const int32 I = Index(Path[K]);
+				if (K > 0 && bHasLinks)
+				{
+					int32 Link = INDEX_NONE;
+					double Cost;
+					Visit.Evaluate(Path[K-1], Path[K], Cost, Link);
+					if (LinkIds.IsValidIndex(Link))
+					{
+						Result.Points.Last().CustomNavLinkId = LinkIds[Link];
+					}
+				}
+				Result.Cost = Offset + (K ? Search.NodePool.Find(Path[K])->TraversalCost : 0.);
+				if (!Result.Points.Last().Location.Equals(Positions[I], 1.))
+				{
+					Result.Points.Emplace(Positions[I]);
+					Result.CumulativeCosts.Add(Result.Cost);
+				}
+				Result.Points.Last().NodeRef = NavNodeRef(I + 1);
+			}
+		}
+		if (Result.bComplete || !Visit.bSkipped || Visit.bAllowDanger)
+		{
+			break;
+		}
+		// A complete hazardous detour takes precedence over a safe partial path.
+		Prefix = MoveTemp(Result);
+		Result = {};
+		Result.Info.Source = Names[A];
+		Result.Info.Destination = Names[B];
+		Result.Info.Visited = Prefix.Info.Visited;
+		Visit.bAllowDanger = true;
+		Visit.StoppedAt = INDEX_NONE;
+		Visit.Reason = NAME_None;
+		Visit.Nearest = TNumericLimits<double>::Max();
 	}
-	Result.bComplete = Path.Status == MaxAIN::EResult::Complete;
-	Result.Cost = Path.Cost + Offset;
 	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.Goal, 1.))
 	{
 		Result.bComplete = Visit.Clear(Positions[B], Q.Goal);
 		if (Result.bComplete)
 		{
-			Result.Cost += FVector::Distance(Q.Goal, Positions[B]);
+			double Tail = 0.;
+			Visit.Blocked(Positions[B], Q.Goal, false, &Tail);
+			Result.Cost += Tail;
 			Result.Points.Emplace(Q.Goal);
 			Result.CumulativeCosts.Add(Result.Cost);
 		}
 	}
 
 	// Shorten only endpoint connectors. Never cut through a directed portal or a penalized leg.
-	if (Rules && Result.bComplete && Q.Hazards.IsEmpty() && !bHasLinks && !Mask.bHasWeightedAreas)
+	if (Rules && Result.bComplete && Q.Hazards.IsEmpty() && !bHasLinks && !Areas.bWeighted)
 	{
 		auto Trim = [&](int32 I)
 		{

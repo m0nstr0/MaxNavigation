@@ -1,6 +1,5 @@
 #include "MaxNavigationSystem.h"
 #include "MaxNavigationData.h"
-#include "NavSystemConfigOverride.h"
 #include "UObject/Package.h"
 #include "NavigationPath.h"
 #include "MaxNavLevel.h"
@@ -23,48 +22,6 @@ EMaxRouteMode LevelMode(const UWorld& World)
 }
 }
 
-void UMaxNavigationSystem::Prepare(UWorld* World, const UWorld::InitializationValues Options)
-{
-	if (!World || !World->PersistentLevel || World->GetNavigationSystem() || (!World->IsGameWorld() && World->WorldType != EWorldType::Editor))
-	{
-		return;
-	}
-	const auto* Source = UMaxNavigationSourceData::Find(World);
-	bool bRequested = Source && Source->HasGraph();
-	const AActor* Existing = nullptr;
-	for (const AActor* Actor : World->PersistentLevel->Actors)
-	{
-		if (IsValid(Actor))
-		{
-			bRequested |= Actor->IsA<AMaxNavigationVolume>();
-			if (Actor->IsA<ANavSystemConfigOverride>() || (Actor->IsA<ANavigationData>() && !Actor->IsA<AMaxNavigationData>()))
-			{
-				Existing = Actor;
-			}
-		}
-	}
-	if (!bRequested)
-	{
-		return;
-	}
-	auto* WS = World->GetWorldSettings();
-	auto* Base = WS ? WS->GetNavigationSystemConfig() : nullptr;
-	if (!Base || Base->NavigationSystemClass.IsNull() || Base->NavigationSystemClass.ResolveClass() == StaticClass())
-	{
-		return;
-	}
-	if (Existing || WS->GetNavigationSystemConfigOverride() || Base->GetClass() != UNavigationSystemModuleConfig::StaticClass() ||
-	    Base->NavigationSystemClass.ResolveClass() != UNavigationSystemV1::StaticClass())
-	{
-		UE_LOG(LogNavigation, Display, TEXT("MaxNavigation: kept %s and %s on %s. Review saved navigation before converting this level."),
-		       *Base->NavigationSystemClass.ToString(), *GetNameSafe(Existing), *World->GetName());
-		return;
-	}
-	auto* Local = DuplicateObject<UNavigationSystemConfig>(Base, GetTransientPackage());
-	Local->NavigationSystemClass = FSoftClassPath(StaticClass());
-	WS->SetNavigationSystemConfigOverride(Local);
-}
-
 void UMaxNavigationSystem::Configure(const UNavigationSystemConfig& Config)
 {
 	Super::Configure(Config);
@@ -77,7 +34,8 @@ void UMaxNavigationSystem::Configure(const UNavigationSystemConfig& Config)
 	for (int32 Index = 0; Index < SupportedAgents.Num(); ++Index)
 	{
 		auto& Agent = SupportedAgents[Index];
-		const bool bParticipates = !Graph || Graph->GraphAgents.Contains(Index);
+		const bool bParticipates = Graph ? Graph->HasGraph() && Graph->GraphAgents.Contains(Index) :
+			(GetWorld() && bool(TActorIterator<AMaxNavigationVolume>(GetWorld())));
 		if (bParticipates && Agent.GetNavDataClass<ANavigationData>() == ARecastNavMesh::StaticClass())
 		{
 			Agent.SetNavDataClass(Provider);
@@ -153,8 +111,8 @@ UMaxNavigationSourceData* UMaxNavigationSystem::GetLevelGraph(const UObject* Con
 
 bool UMaxNavigationSystem::IsRouteBlocked(const UObject* Context, FVector Start, FVector End)
 {
-	const auto* Areas = FMaxNavAreas::Get(Context ? Context->GetWorld() : nullptr);
-	return Areas && Areas->Test(Start, End, false);
+	const auto* Areas = AMaxNavigationData::ForAgent(Context ? Context->GetWorld() : nullptr);
+	return Areas && Areas->IsBlocked(Start, End, false);
 }
 
 void UMaxNavigationSystem::DescribePath(UNavigationPath* Path, bool& bUsedRecast, bool& bFallback)
