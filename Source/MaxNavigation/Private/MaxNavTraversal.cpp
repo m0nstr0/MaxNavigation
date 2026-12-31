@@ -24,14 +24,14 @@ namespace
 class FWaypointQuery final : public FMaxGraphQueryFilter
 {
 public:
-	FWaypointQuery(const FMaxNavGraph& Graph, const FMaxNavRequest& Request, UWorld* Scene, const FMaxNavTraversalData& Data)
-		: FMaxGraphQueryFilter(Data, Request.Filter), View(Graph), Q(Request), World(Scene), Lift(0, 0, Graph.Lift)
+	FWaypointQuery(const FMaxNavGraph& Graph, const FPathFindingQueryData& Request, const FMaxNavConstraints& Restrictions, UWorld* Scene, const FMaxNavTraversalData& Data)
+		: FMaxGraphQueryFilter(Data, Request.QueryFilter), View(Graph), Q(Request), Constraints(Restrictions), World(Scene), Lift(0, 0, Graph.Lift)
 	{
 	}
 
 	bool Unsafe(FVector A, FVector B) const
 	{
-		return Q.Hazards.ContainsByPredicate([&](const FSphere& Zone)
+		return Constraints.Hazards.ContainsByPredicate([&](const FSphere& Zone)
 		{
 			return FMath::PointDistToSegmentSquared(Zone.Center, A + Lift, B + Lift) < FMath::Square(Zone.W);
 		});
@@ -54,7 +54,7 @@ public:
 	}
 	uint32 GetMaxSearchNodes() const { return Filter && !bFlood ? Filter->GetMaxSearchNodes() : MAX_uint32; }
 	double GetCostLimit() const { return Q.CostLimit; }
-	bool WantsPartialSolution() const { return Q.bAllowPartial; }
+	bool WantsPartialSolution() const { return Q.bAllowPartialPaths; }
 	bool ShouldIncludeStartNodeInPath() const { return true; }
 
 	// A normal link and a smart link can connect the same two points. Retain the cheapest allowed one.
@@ -63,14 +63,10 @@ public:
 		const FVector A = View.Positions[View.Index(From)];
 		const FVector B = View.Positions[View.Index(To)];
 		Best = TNumericLimits<double>::Max();
-		if (Veto && (*Veto)(A, B, false))
-		{
-			return false;
-		}
 		const int32 Target = View.Index(To);
 		for (const auto& Edge : View.Edges(From))
 		{
-			if (Edge.To != Target || (Edge.Link >= 0 && Q.DeniedLinks && Q.DeniedLinks->Contains(Edge.Link)))
+			if (Edge.To != Target || (Edge.Link >= 0 && Constraints.DeniedLinks && Constraints.DeniedLinks->Contains(Edge.Link)))
 			{
 				continue;
 			}
@@ -158,7 +154,7 @@ public:
 		{
 			return true;
 		}
-		if ((Veto && (*Veto)(A, B, Leaving)) || Blocked(A, B, Leaving, Cost))
+		if (Blocked(A, B, Leaving, Cost))
 		{
 			return false;
 		}
@@ -176,9 +172,9 @@ public:
 	{
 		const bool Start = Source == INDEX_NONE;
 		const double Radius = Start ? View.StartRadius : View.GoalRadius;
-		if (!Start && !Q.Exact.IsNone())
+		if (!Start && !Constraints.Exact.IsNone())
 		{
-			return View.Addresses.FindRef(Q.Exact, INDEX_NONE);
+			return View.Addresses.FindRef(Constraints.Exact, INDEX_NONE);
 		}
 		if (!View.Rules)
 		{
@@ -193,7 +189,7 @@ public:
 		{
 			const FVector P = View.Positions[I];
 			const double D = FVector::DistSquared(Feet, P);
-			if (D <= 1. && (!Start || Q.Deferred.IsNone() || View.Names[I] != Q.Deferred) &&
+			if (D <= 1. && (!Start || Constraints.Deferred.IsNone() || View.Names[I] != Constraints.Deferred) &&
 			    (!Start || !Blocked(Feet, P)))
 			{
 				return I;
@@ -223,7 +219,7 @@ public:
 				continue;
 			}
 			if ((!Escaping && Unsafe(Feet, View.Positions[I])) ||
-				(Start && ((!Q.Deferred.IsNone() && Q.Deferred == View.Names[I]) || View.Edges(Ref(I)).IsEmpty())))
+				(Start && ((!Constraints.Deferred.IsNone() && Constraints.Deferred == View.Names[I]) || View.Edges(Ref(I)).IsEmpty())))
 			{
 				if (Backup < 0)
 				{
@@ -237,19 +233,19 @@ public:
 	}
 
 	const FMaxNavGraph& View;
-	const FMaxNavRequest& Q;
+	const FPathFindingQueryData& Q;
+	const FMaxNavConstraints& Constraints;
 	UWorld* World;
 	FVector Lift;
-	const FMaxNavRoutePlanner::FBlocked* Veto = nullptr;
 };
 }
 
-TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas) const
+TBitArray<> FMaxNavGraph::Reachable(const FPathFindingQueryData& Q, const FMaxNavConstraints& Constraints, UWorld* World, const FMaxNavTraversalData& Areas) const
 {
-	FWaypointQuery Visit(*this, Q, World, Areas);
+	FWaypointQuery Visit(*this, Q, Constraints, World, Areas);
 	TBitArray<> Out(false, Positions.Num());
-	const int32 A = Visit.Anchor(Q.Start);
-	if (A >= 0 && Visit.Clear(Q.Start, Positions[A], true))
+	const int32 A = Visit.Anchor(Q.StartLocation);
+	if (A >= 0 && Visit.Clear(Q.StartLocation, Positions[A], true))
 	{
 		Visit.bFlood = true;
 		Visit.bAllowDanger = true;
@@ -264,18 +260,17 @@ TBitArray<> FMaxNavGraph::Reachable(const FMaxNavRequest& Q, UWorld* World, cons
 	return Out;
 }
 
-FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto) const
+FMaxNavLeg FMaxNavGraph::Route(const FPathFindingQueryData& Q, const FMaxNavConstraints& Constraints, UWorld* World, const FMaxNavTraversalData& Areas, bool bProbe) const
 {
-	FMaxNavResult Result;
-	FWaypointQuery Visit(*this, Q, World, Areas);
-	Visit.Veto = Veto;
-	const int32 A = Visit.Anchor(Q.Start);
-	if (A < 0 || !Visit.Clear(Q.Start, Positions[A], true))
+	FMaxNavLeg Result;
+	FWaypointQuery Visit(*this, Q, Constraints, World, Areas);
+	const int32 A = Visit.Anchor(Q.StartLocation);
+	if (A < 0 || !Visit.Clear(Q.StartLocation, Positions[A], true))
 	{
 		return Result;
 	}
 	Result.Info.Source = Names[A];
-	const int32 B = Visit.Anchor(Q.Goal, A);
+	const int32 B = Visit.Anchor(Q.EndLocation, A);
 	if (B < 0)
 	{
 		return Result;
@@ -291,7 +286,7 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 	Visit.bAllowDanger = Visit.Unsafe(Positions[A], Positions[A]) || Visit.Unsafe(Positions[B], Positions[B]);
 	FGraphAStar<FMaxNavGraph> Search(*this);
 	Visit.Search = &Search;
-	FMaxNavResult Prefix;
+	FMaxNavLeg Prefix;
 	for (;;)
 	{
 		TArray<int32> Path;
@@ -299,9 +294,24 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 		Result.Info.Visited += Search.NodePool.Num();
 		if (Status == EGraphAStarResult::InfiniteLoop || Status == EGraphAStarResult::SearchFail)
 		{
-			return {};
+			return Result;
 		}
 		Result.bComplete = !Path.IsEmpty() && Path.Last() == Visit.Goal;
+		if (bProbe)
+		{
+			// FGraphAStar produces indices. Skip path point, cost, partial-prefix and link materialization.
+			if (Result.bComplete)
+			{
+				Result.bComplete = Visit.Clear(Positions[B], Q.EndLocation);
+				return Result;
+			}
+			if (!Visit.bSkipped || Visit.bAllowDanger)
+			{
+				return Result;
+			}
+			Visit.bAllowDanger = true;
+			continue;
+		}
 		if (!Result.bComplete)
 		{
 			Result.Info.RejectedBounds = Visit.RejectedBounds;
@@ -311,7 +321,7 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 			// For a blocked door prefer the reachable approach to the rejected edge over a point behind a wall.
 			Result.Info.Barrier = Visit.Reason;
 			Path.Reset();
-			if (Q.bAllowPartial)
+			if (Q.bAllowPartialPaths)
 			{
 				for (auto* Node = Search.NodePool.Find(Visit.StoppedAt); Node; )
 				{
@@ -325,13 +335,13 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 		{
 			return Prefix;
 		}
-		if (!Path.IsEmpty() && (Result.bComplete || Q.bAllowPartial))
+		if (!Path.IsEmpty() && (Result.bComplete || Q.bAllowPartialPaths))
 		{
 			Result.Info.bDanger = Visit.bAllowDanger;
-			Result.Points.Emplace(Q.Start);
+			Result.Points.Emplace(Q.StartLocation);
 			Result.CumulativeCosts.Add(0.);
 			double Offset = 0.;
-			Visit.Blocked(Q.Start, Positions[A], true, &Offset);
+			Visit.Blocked(Q.StartLocation, Positions[A], true, &Offset);
 			for (int32 K = 0; K < Path.Num(); ++K)
 			{
 				const int32 I = Index(Path[K]);
@@ -370,21 +380,21 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 		Visit.BestApproach = TNumericLimits<double>::Max();
 		Visit.Nearest = TNumericLimits<double>::Max();
 	}
-	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.Goal, 1.))
+	if (Result.bComplete && !Result.Points.Last().Location.Equals(Q.EndLocation, 1.))
 	{
-		Result.bComplete = Visit.Clear(Positions[B], Q.Goal);
+		Result.bComplete = Visit.Clear(Positions[B], Q.EndLocation);
 		if (Result.bComplete)
 		{
 			double Tail = 0.;
-			Visit.Blocked(Positions[B], Q.Goal, false, &Tail);
+			Visit.Blocked(Positions[B], Q.EndLocation, false, &Tail);
 			Result.Cost += Tail;
-			Result.Points.Emplace(Q.Goal);
+			Result.Points.Emplace(Q.EndLocation);
 			Result.CumulativeCosts.Add(Result.Cost);
 		}
 	}
 
 	// Shorten only endpoint connectors. Never cut through a directed portal or a penalized leg.
-	if (Rules && Result.bComplete && Q.Hazards.IsEmpty() && !bHasLinks)
+	if (Rules && Result.bComplete && Constraints.Hazards.IsEmpty() && !bHasLinks)
 	{
 		auto Trim = [&](int32 I)
 		{
@@ -408,7 +418,7 @@ FMaxNavResult FMaxNavGraph::Route(const FMaxNavRequest& Q, UWorld* World, const 
 		{
 			Trim(Result.Points.Num() - 2);
 		}
-		if (Result.Points.Num() >= 3 && !Result.Points[0].NodeRef && FVector::DistSquared(Q.Start, Result.Points[2].Location) <
+		if (Result.Points.Num() >= 3 && !Result.Points[0].NodeRef && FVector::DistSquared(Q.StartLocation, Result.Points[2].Location) <
 			FVector::DistSquared(Positions[A], Result.Points[2].Location))
 		{
 			Trim(1);

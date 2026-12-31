@@ -182,8 +182,10 @@ void FMaxNavMode::Edited(const FPropertyChangedEvent& Event)
 	}
 	if (Selection.IsEmpty())
 	{
-		// The details panel edits the map policy when no point is selected.
-		Refresh();
+		// The level already published mode and priority changes in PostEditChangeProperty.
+		const FName Member = Event.GetMemberPropertyName();
+		Refresh(Member != GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, NavigationMode) &&
+			Member != GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, HybridPriority));
 		return;
 	}
 	auto* Point = Selection.Last();

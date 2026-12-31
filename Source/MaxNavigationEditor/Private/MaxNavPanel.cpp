@@ -71,7 +71,7 @@ TSharedRef<SWidget> FMaxNavMode::Panel()
 	{
 		const FScopedTransaction Undo(LOCTEXT("PortalEdit", "Update surface handoffs"));
 		auto* WorldSettings = UMaxNavEditorTools::Level();
-		const int32 Count = WorldSettings ? FMaxNavRoutePlanner::BuildTransitions(*WorldSettings) : INDEX_NONE;
+		const int32 Count = WorldSettings ? FMaxNavPolicy::BuildTransitions(*WorldSettings) : INDEX_NONE;
 		if (Count >= 0)
 		{
 			Refresh();

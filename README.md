@@ -49,3 +49,9 @@ If a sphere defines a forbidden radius for the path centerline, add `MaxNavModif
 In an isolated PIE session with automation tests enabled, run `MaxNavigation.Benchmark A B` with the zero-based indices of two mutually linked waypoints across an open passage. The synthetic blocker is 25 × 150 × 260 cm, normal to X. The command temporarily changes navigation, invalidates affected paths and removes the blocker. Use a fresh session for gameplay tests.
 
 Record the CPU trace channel. Inspect `MaxNavBench_Regular` and `MaxNavBench_Weighted` for 512 synchronous graph searches per case, after 32 warm-ups. `MaxNavBench_Close` and `MaxNavBench_Open` time 64 regional updates each, excluding component registration and octree flushing. Check the route signature, directed-edge mismatches, transitions and relocation checks in the log. `MaxNavigation_PublishChanges`, `MaxNavigation_GatherAreas` and `MaxNavigation_CompileIntervals` also run outside the benchmark.
+
+## Engine query contract
+
+Use FPathFindingQuery and FPathFindingResult through the navigation system. FMaxNavigationPath adds named anchors and traversal diagnostics. The standalone request, result, provider and planner APIs have been retired. FMaxNavPolicy::Resolve and BuildTransitions remain available. Each Hybrid attempt receives the original query flags and the remaining cost budget. A probe leaves PathInstanceToFill intact.
+
+Use the standard EQS Simple Grid with navigation projection and Pathfinding. Pathing Grid and Pathfinding Batch read Recast polygons directly and need tiles. Max.Navigation.Enabled exercises projected points and dynamic exclusions without Recast tiles.

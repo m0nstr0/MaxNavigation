@@ -149,6 +149,11 @@ public:
 	ULevel* GetLevel() const;
 	virtual UWorld* GetWorld() const override;
 
+#if WITH_EDITOR
+	/** Publish a policy edited outside the navigation mode to both live and worker queries. */
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;
+#endif
+
 	UPROPERTY(VisibleAnywhere, Category = "Max Navigation")
 	int32 SchemaVersion = 2;
 

@@ -134,7 +134,8 @@ protected:
 private:
 	friend struct FMaxNavGraph;
 	friend struct FMaxNavBenchmark;
-	friend class FMaxNavRoutePlanner;
+	/** A non-null visit counter selects a probe. Probes never publish or reset a path. */
+	static FPathFindingResult RunQuery(const FNavAgentProperties& Agent, const FPathFindingQuery& Query, int32* TestVisited);
 	uint32 Revision = 0;
 	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> ActiveHazards;
 

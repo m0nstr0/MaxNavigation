@@ -90,14 +90,15 @@ void AMaxNavigationData::GetReachablePoints(FVector Feet, const UObject* Querier
 	{
 		TSet<int32> Denied;
 		View->DeniedLinks(Querier, Denied);
-		FMaxNavRequest Request{Feet, Feet, NAME_None, 5., View->AgentIndex, false, Querier, 0, Filter};
-		Request.DeniedLinks = &Denied;
+		FPathFindingQueryData Request(Querier, Feet, Feet, Filter);
+		FMaxNavConstraints Constraints;
+		Constraints.DeniedLinks = &Denied;
 		const auto Hazards = ActiveHazards;
 		if (Hazards)
 		{
-			Request.Hazards = MakeArrayView(*Hazards);
+			Constraints.Hazards = MakeArrayView(*Hazards);
 		}
-		const auto Seen = View->Reachable(Request, GetWorld(), *Modifiers);
+		const auto Seen = View->Reachable(Request, Constraints, GetWorld(), *Modifiers);
 		for (TConstSetBitIterator<> It(Seen); It; ++It)
 		{
 			Out.Add(View->Names[It.GetIndex()]);
@@ -473,6 +474,15 @@ FPathFindingResult AMaxNavigationData::SearchSurface(const FNavAgentProperties& 
 FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, const FPathFindingQuery& Query)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_FindPath);
+	return RunQuery(Agent, Query, nullptr);
+}
+
+FPathFindingResult AMaxNavigationData::RunQuery(const FNavAgentProperties& Agent, const FPathFindingQuery& Query, int32* TestVisited)
+{
+	if (Query.StartLocation.ContainsNaN() || Query.EndLocation.ContainsNaN() || Query.CostLimit < 0.)
+	{
+		return ENavigationQueryResult::Error;
+	}
 	const auto* Self = Cast<AMaxNavigationData>(Query.NavData.Get());
 	TSharedPtr<const FMaxNavTraversalData> Data;
 	const auto View = Self ? Self->Read(&Data) : nullptr;
@@ -486,33 +496,49 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 		{
 			return ENavigationQueryResult::Fail;
 		}
+		if (TestVisited && Query.CostLimit == TNumericLimits<double>::Max())
+		{
+			return ARecastNavMesh::TestPath(Agent, Query, TestVisited) ? ENavigationQueryResult::Success : ENavigationQueryResult::Fail;
+		}
+		if (TestVisited)
+		{
+			FPathFindingQuery Probe = Query;
+			Probe.PathInstanceToFill.Reset();
+			Probe.SetAllowPartialPaths(false);
+			const auto Found = SearchSurface(Agent, Probe);
+			return Found.IsSuccessful() && Found.Path && !Found.IsPartial() && Found.Path->GetCost() <= Query.CostLimit ?
+				ENavigationQueryResult::Success : ENavigationQueryResult::Fail;
+		}
 		return SearchSurface(Agent, Query);
 	}
 	UWorld* World = IsInGameThread() ? Self->GetWorld() : nullptr;
 	FPathFindingResult Out(ENavigationQueryResult::Fail);
 	auto* Intent = Query.PathInstanceToFill ? Query.PathInstanceToFill->CastPath<FMaxNavigationPath>() : nullptr;
-	FMaxNavRequest Request{Query.StartLocation, Query.EndLocation, Intent ? Intent->Exact : NAME_None, 5., View->AgentIndex,
-	                      !!Query.bAllowPartialPaths, World ? Query.Owner.Get() : nullptr, Intent ? Intent->MoveId : 0, Query.QueryFilter};
-	Request.CostLimit = Query.CostLimit;
-	const FMaxGraphQueryFilter Limit(*Data, Query.QueryFilter);
+	FPathFindingQueryData Request = Query;
+	FMaxNavConstraints Constraints;
+	if (TestVisited)
+	{
+		Request.bAllowPartialPaths = false;
+	}
 	if (Intent)
 	{
-		Request.Deferred = Intent->Deferred;
-		if (!Request.Exact.IsNone())
+		Constraints.Exact = Intent->Exact;
+		Constraints.Deferred = Intent->Deferred;
+		if (!Constraints.Exact.IsNone())
 		{
-			const auto* Node = View->Addresses.Find(Request.Exact);
+			const auto* Node = View->Addresses.Find(Constraints.Exact);
 			if (!Node)
 			{
 				return Out;
 			}
-			Request.Goal = View->Positions[*Node];
+			Request.EndLocation = View->Positions[*Node];
 		}
 	}
 	TSet<int32> Denied;
 	if (World && !View->LinkOwners.IsEmpty())
 	{
-		View->DeniedLinks(Request.Owner, Denied);
-		Request.DeniedLinks = &Denied;
+		View->DeniedLinks(Query.Owner.Get(), Denied);
+		Constraints.DeniedLinks = &Denied;
 	}
 	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> Hazards;
 	{
@@ -521,85 +547,10 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 	}
 	if (Hazards)
 	{
-		Request.Hazards = MakeArrayView(*Hazards);
+		Constraints.Hazards = MakeArrayView(*Hazards);
 	}
-	auto Graph = [&](const FMaxNavRequest& Part)
-	{ return View->Route(Part, World, *Data); };
-	FMaxNavResult Answer;
-	if (World && !View->bStreaming)
-	{
-		Answer = FMaxNavRoutePlanner::FindInternal(*World, Request, Graph, true);
-	}
-	else
-	{
-		auto Validate = [&](FMaxNavResult Result, bool bSurface) -> FMaxNavResult
-		{
-			for (int32 I = 1; I < Result.Points.Num(); ++I)
-			{
-				const FVector A = Result.Points[I - 1].Location;
-				const FVector B = Result.Points[I].Location;
-				if (bSurface && Limit.Blocked(A, B, I == 1))
-				{
-					return {};
-				}
-				if (!View->Zones.IsEmpty())
-				{
-					const int32 Count = FMath::Max(1, FMath::CeilToInt(FVector::Distance(A, B) / 30.));
-					for (int32 J = 0; J < Count; ++J)
-					{
-						const auto Mode = View->Resolve(FMath::Lerp(A, B, (J + .5) / Count)).Mode;
-						if (Mode == (bSurface ? EMaxRouteMode::Waypoints : EMaxRouteMode::Recast))
-						{
-							return {};
-						}
-					}
-				}
-			}
-			return Result;
-		};
-		auto Points = [&](const FMaxNavRequest& Part)
-		{
-			return Validate(Graph(Part), false);
-		};
-		auto Surface = [&](const FMaxNavRequest& Part)
-		{
-			FPathFindingQuery Raw = Query;
-			Raw.PathInstanceToFill.Reset();
-			Raw.StartLocation = Part.Start;
-			Raw.EndLocation = Part.Goal;
-			Raw.SetAllowPartialPaths(Part.bAllowPartial);
-			const auto Native = SearchSurface(Agent, Raw);
-			FMaxNavResult R;
-			if (Native.IsSuccessful() && Native.Path)
-			{
-				R.SurfacePath = Native.Path;
-				R.bUsedRecast = true;
-				R.bComplete = !Native.Path->IsPartial();
-				R.Cost = Native.Path->GetCost();
-				R.Points = Native.Path->GetPathPoints();
-			}
-			return Validate(MoveTemp(R), true);
-		};
-		const auto Policy = View->Resolve(Request.Start);
-		Answer = FMaxNavRoutePlanner::Select(Policy, Request, Points, Surface);
-		if (!Answer.bComplete && !View->Handoffs.IsEmpty())
-		{
-			TArray<FMaxNavGraph::FPortal> Portals;
-			for (auto Portal : View->Handoffs)
-			{
-				FNavLocation Floor;
-				if (Self->ARecastNavMesh::ProjectPoint(Portal.Floor, Floor, FVector(32, 32, 40), Query.QueryFilter, nullptr) &&
-				    FMath::Abs(Floor.Location.Z - Portal.Location.Z) < 45. &&
-				    FVector::DistSquared2D(Floor.Location, Portal.Location) <= FMath::Square(150.) &&
-				    !Limit.Blocked(Portal.Location, Floor.Location, false))
-				{
-					Portal.Floor = Floor.Location;
-					Portals.Add(Portal);
-				}
-			}
-			Answer = FMaxNavGraph::Compose(Request, Policy, MoveTemp(Answer), Portals, Points, Surface);
-		}
-	}
+	auto Answer = View->Plan(*Self, World, Agent, Query, Request, Constraints, *Data, Intent ? Intent->MoveId : 0, TestVisited);
+	const auto& Points = Answer.GetPoints();
 	// A worker may finish after a level streamed out or a door changed during the search.
 	if (!World)
 	{
@@ -610,32 +561,43 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 		}
 		if (Data != Self->AreaData)
 		{
+			if (TestVisited)
+			{
+				return Out;
+			}
+			const FMaxGraphQueryFilter Limit(*Data, Query.QueryFilter);
 			// An opened gate can make a partial result obsolete even when the prefix is still clear.
 			if (!Answer.bComplete)
 			{
 				return Out;
 			}
 			const FMaxGraphQueryFilter Latest(*Self->AreaData, Query.QueryFilter);
-			for (int32 I = 1; I < Answer.Points.Num(); ++I)
+			for (int32 I = 1; I < Points.Num(); ++I)
 			{
-				if (LegChanged(*View, Answer.Points[I - 1], Answer.Points[I], I == 1, Limit, Latest))
+				if (LegChanged(*View, Points[I - 1], Points[I], I == 1, Limit, Latest))
 				{
 					return Out;
 				}
 			}
 		}
 	}
+	if (TestVisited)
+	{
+		return Answer.bComplete && Answer.Cost <= Query.CostLimit ? ENavigationQueryResult::Success : ENavigationQueryResult::Fail;
+	}
 	if (Intent)
 	{
 		Intent->Info = Answer.Info;
 	}
-	if (Answer.Points.IsEmpty() || Answer.Cost > Query.CostLimit || (!Answer.bComplete && (!Query.bAllowPartialPaths || Answer.Points.Num() < 2)))
+	if (Points.IsEmpty() || Answer.Cost > Query.CostLimit || (!Answer.bComplete && (!Query.bAllowPartialPaths || Points.Num() < 2)))
 	{
 		return Out;
 	}
 	if (Answer.SurfacePath && !Query.PathInstanceToFill)
 	{
 		Out.Path = Answer.SurfacePath;
+		// A surface corridor may reach its projection yet fall short of the requested goal.
+		Out.Path->SetIsPartial(!Answer.bComplete);
 	}
 	else
 	{
@@ -648,7 +610,14 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 		{
 			Out.Path->ResetForRepath();
 		}
-		Out.Path->GetPathPoints() = MoveTemp(Answer.Points);
+		if (Answer.SurfacePath)
+		{
+			Out.Path->GetPathPoints() = Points;
+		}
+		else
+		{
+			Out.Path->GetPathPoints() = MoveTemp(Answer.Points);
+		}
 		if (Out.Path->GetPathPoints().Num() == 1)
 		{
 			Out.Path->GetPathPoints().Emplace(Query.EndLocation);
@@ -679,12 +648,14 @@ FPathFindingResult AMaxNavigationData::Search(const FNavAgentProperties& Agent, 
 
 bool AMaxNavigationData::Test(const FNavAgentProperties& Agent, const FPathFindingQuery& Query, int32* Visited)
 {
-	auto Found = Search(Agent, Query);
+	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_TestPath);
+	int32 Count = 0;
+	const bool bFound = RunQuery(Agent, Query, &Count).IsSuccessful();
 	if (Visited)
 	{
-		*Visited = Found.Path ? Found.Path->GetPathPoints().Num() : 0;
+		*Visited = Count;
 	}
-	return Found.IsSuccessful() && Found.Path && !Found.Path->IsPartial();
+	return bFound;
 }
 
 FBox AMaxNavigationData::GetBounds() const
@@ -755,12 +726,13 @@ bool AMaxNavigationData::GetRandomReachablePointInRadius(const FVector& Origin, 
 	{
 		return Super::GetRandomReachablePointInRadius(Origin, Radius, OutResult, Filter, Querier);
 	}
-	FMaxNavRequest Request{Origin, Origin, NAME_None, 5., View->AgentIndex, false, Querier, 0, Filter};
+	FPathFindingQueryData Request(Querier, Origin, Origin, Filter);
+	FMaxNavConstraints Constraints;
 	TSet<int32> Denied;
 	if (IsInGameThread())
 	{
 		View->DeniedLinks(Querier, Denied);
-		Request.DeniedLinks = &Denied;
+		Constraints.DeniedLinks = &Denied;
 	}
 	TSharedPtr<const TArray<FSphere>, ESPMode::ThreadSafe> Hazards;
 	{
@@ -769,9 +741,9 @@ bool AMaxNavigationData::GetRandomReachablePointInRadius(const FVector& Origin, 
 	}
 	if (Hazards)
 	{
-		Request.Hazards = MakeArrayView(*Hazards);
+		Constraints.Hazards = MakeArrayView(*Hazards);
 	}
-	const auto Reachable = View->Reachable(Request, IsInGameThread() ? GetWorld() : nullptr, *Modifiers);
+	const auto Reachable = View->Reachable(Request, Constraints, IsInGameThread() ? GetWorld() : nullptr, *Modifiers);
 	const FMaxGraphQueryFilter Limit(*Modifiers, Filter);
 	int32 Count = 0;
 	for (int32 I = 0; I < View->Positions.Num(); ++I)

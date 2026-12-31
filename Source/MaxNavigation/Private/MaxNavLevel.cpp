@@ -3,6 +3,29 @@
 #include "Engine/World.h"
 #include "MaxNavProjectSettings.h"
 #include "Components/BrushComponent.h"
+#if WITH_EDITOR
+#include "EngineUtils.h"
+#include "MaxNavigationData.h"
+
+void UMaxNavigationSourceData::PostEditChangeProperty(FPropertyChangedEvent& Event)
+{
+	Super::PostEditChangeProperty(Event);
+	const FName Member = Event.GetMemberPropertyName();
+	if (Member != GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, NavigationMode) &&
+		Member != GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, HybridPriority))
+	{
+		return;
+	}
+	// This also covers Details and Python without an active FMaxNavMode.
+	if (UWorld* World = GetWorld(); World && Find(World) == this)
+	{
+		for (TActorIterator<AMaxNavigationData> It(World); It; ++It)
+		{
+			It->RefreshGraph(true);
+		}
+	}
+}
+#endif
 
 bool UMaxNavPointBase::CanConnect_Implementation(const UMaxNavPointBase* Other) const
 {

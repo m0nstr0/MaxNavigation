@@ -2,6 +2,42 @@
 
 #include "MaxNavQuery.h"
 #include "MaxNavAreaData.h"
+#include "NavigationSystemTypes.h"
+#include "NavigationData.h"
+
+/** Borrowed, immutable metadata for one invocation. Never retained by a published graph. */
+struct FMaxNavConstraints
+{
+	FName Exact;
+	FName Deferred;
+	TConstArrayView<FSphere> Hazards;
+	const TSet<int32>* DeniedLinks = nullptr;
+};
+
+/** Intermediate candidate. Retain a Recast corridor without duplicating its point array. */
+struct FMaxNavLeg
+{
+	TArray<FNavPathPoint> Points;
+	TArray<double> CumulativeCosts;
+	FNavPathSharedPtr SurfacePath;
+	FMaxRouteInfo Info;
+	double Cost = 0.;
+	bool bComplete = false;
+	bool bUsedRecast = false;
+	bool bFallback = false;
+
+	const TArray<FNavPathPoint>& GetPoints() const
+	{
+		return SurfacePath ? SurfacePath->GetPathPoints() : Points;
+	}
+
+	/** Projection may land away from the requested endpoint. Check the original goal in cm. */
+	bool Reached(const FPathFindingQueryData& Query) const
+	{
+		return bComplete && Cost <= Query.CostLimit && !GetPoints().IsEmpty() &&
+			FVector::DistSquared(GetPoints().Last().Location, Query.EndLocation) <= FMath::Square(5.);
+	}
+};
 
 /** Immutable per-agent graph. Built on the game thread and shared by synchronous and worker searches. */
 struct FMaxNavGraph
@@ -15,10 +51,16 @@ struct FMaxNavGraph
 		bool Leave;
 	};
 
-	/** Combine directional crossings on both synchronous and asynchronous queries. */
-	static FMaxNavResult Compose(const FMaxNavRequest& Query, const FMaxNavPolicy& Policy, FMaxNavResult Direct,
-	                             const TArray<FPortal>& Portals, const FMaxNavRoutePlanner::FSearch& Points,
-	                             const FMaxNavRoutePlanner::FSearch& Surface);
+	using FSearch = TFunctionRef<FMaxNavLeg(const FPathFindingQueryData&, const FMaxNavConstraints&)>;
+
+	/** Accept a complete affordable candidate before considering partial results. */
+	static FMaxNavLeg Select(const FMaxNavPolicy& Policy, const FPathFindingQueryData& Query, const FMaxNavConstraints& Rules, FSearch Graph, FSearch Mesh);
+
+	/** Join directed graph and surface legs with a common cost budget. */
+	static FMaxNavLeg Compose(const FPathFindingQueryData& Query, const FMaxNavConstraints& Rules, const FMaxNavPolicy& Policy, FMaxNavLeg Direct, const TArray<FPortal>& Portals, FSearch Points, FSearch Surface);
+
+	/** Shared search for synchronous, streamed and worker requests. World is only available on the game thread. */
+	FMaxNavLeg Plan(const AMaxNavigationData& Nav, UWorld* World, const FNavAgentProperties& Agent, const FPathFindingQuery& Query, const FPathFindingQueryData& Request, const FMaxNavConstraints& Constraints, const FMaxNavTraversalData& Areas, uint32 MoveId, int32* TestVisited) const;
 
 	TArray<FPortal> Handoffs;
 
@@ -108,9 +150,9 @@ struct FMaxNavGraph
 	void Build(UWorld& World, const UMaxNavigationSourceData* Source, int32 Agent,
 	           TConstArrayView<TWeakObjectPtr<ULevel>> Fragments = {}, AMaxNavigationData* Provider = nullptr);
 	void DeniedLinks(const UObject* Owner, TSet<int32>& Out) const;
-	TBitArray<> Reachable(const FMaxNavRequest& Q, UWorld* World, const FMaxNavTraversalData& Areas) const;
+	TBitArray<> Reachable(const FPathFindingQueryData& Q, const FMaxNavConstraints& Constraints, UWorld* World, const FMaxNavTraversalData& Areas) const;
 	int32 Closest(FVector P, FVector Extent, FName Exact = NAME_None) const;
-	FMaxNavResult Route(const FMaxNavRequest& Q, UWorld* CollisionWorld, const FMaxNavTraversalData& Areas, const FMaxNavRoutePlanner::FBlocked* Veto = nullptr) const;
+	FMaxNavLeg Route(const FPathFindingQueryData& Q, const FMaxNavConstraints& Constraints, UWorld* CollisionWorld, const FMaxNavTraversalData& Areas, bool bProbe = false) const;
 	FMaxNavPolicy Resolve(FVector P) const;
 	static FIntVector Cell(FVector P);
 };

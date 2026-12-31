@@ -9,6 +9,7 @@
 #include "NavAreas/NavArea_Obstacle.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Crc.h"
+#include "Misc/CommandLine.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 /** Opt-in, synchronous PIE replay. Keep both measured implementations on the same graph and input sequence. */
@@ -62,23 +63,25 @@ struct FMaxNavBenchmark
 			{
 				const int32 From = I % 8 ? Random.RandHelper(Graph->Positions.Num()) : A;
 				const int32 To = I % 8 ? Random.RandHelper(Graph->Positions.Num()) : B;
-				FMaxNavRequest Request{Graph->Positions[From], Graph->Positions[To], Graph->Names[To]};
-				Request.bAllowPartial = true;
-				FMaxNavResult Result;
+				FPathFindingQueryData Request(nullptr, Graph->Positions[From], Graph->Positions[To], nullptr, 0, false);
+				FMaxNavConstraints Constraints;
+				Constraints.Exact = Graph->Names[To];
+				Request.bAllowPartialPaths = true;
+				FMaxNavLeg Result;
 				if (I < 0)
 				{
-					Graph->Route(Request, nullptr, *Areas);
+					Graph->Route(Request, Constraints, nullptr, *Areas);
 					continue;
 				}
 				if (bWeighted)
 				{
 					TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavBench_Weighted);
-					Result = Graph->Route(Request, nullptr, *Areas);
+					Result = Graph->Route(Request, Constraints, nullptr, *Areas);
 				}
 				else
 				{
 					TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavBench_Regular);
-					Result = Graph->Route(Request, nullptr, *Areas);
+					Result = Graph->Route(Request, Constraints, nullptr, *Areas);
 				}
 				Complete += Result.bComplete;
 				Visited += Result.Info.Visited;
@@ -122,6 +125,37 @@ struct FMaxNavBenchmark
 		System->ProcessPendingOctreeUpdates();
 		Data->RefreshGraph();
 		Replay(false);
+		// Measure the public UE APIs in pairs. Alternate first caller to balance hot caches.
+		// Keep the workload opt-in so existing route-only traces remain comparable.
+		if (FParse::Param(FCommandLine::Get(), TEXT("MaxNavCompareProbes")))
+		{
+			FRandomStream Stream(12345);
+			int32 Mismatches = 0;
+			int32 Complete = 0;
+			for (int32 I = 0; I < 512; ++I)
+			{
+				const int32 From = Stream.RandHelper(Graph->Positions.Num());
+				const int32 To = Stream.RandHelper(Graph->Positions.Num());
+				FPathFindingQuery Query(World->GetWorldSettings(), *Data, Graph->Positions[From], Graph->Positions[To]);
+				Query.SetAllowPartialPaths(false);
+				auto Full = [&]()
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavBench_FullQuery);
+					const auto Route = System->FindPathSync(Data->GetConfig(), Query);
+					return Route.IsSuccessful() && Route.Path && !Route.IsPartial();
+				};
+				auto Exists = [&]()
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavBench_TestQuery);
+					return System->TestPathSync(Query);
+				};
+				const bool First = I % 2 ? Full() : Exists();
+				const bool Second = I % 2 ? Exists() : Full();
+				Mismatches += First != Second;
+				Complete += First;
+			}
+			UE_LOG(LogTemp, Display, TEXT("NavBench probes=512 complete=%d mismatches=%d"), Complete, Mismatches);
+		}
 		int32 Matched = 0;
 		for (int32 I = 0; I < 64; ++I)
 		{

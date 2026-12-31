@@ -32,7 +32,7 @@ public:
 		{
 			AddTextLine(FString::Printf(TEXT("%s  move %u  segment %d  status %d"), *Pawn->GetName(), uint32(Follow->GetCurrentRequestId()), Follow->GetCurrentPathIndex(), int32(Follow->GetStatus())));
 		}
-		const auto Policy = FMaxNavRoutePlanner::Resolve(*Pawn->GetWorld(), Pawn->GetNavAgentLocation());
+		const auto Policy = FMaxNavPolicy::Resolve(*Pawn->GetWorld(), Pawn->GetNavAgentLocation());
 		const auto* Areas = AMaxNavigationData::ForAgent(Pawn->GetWorld());
 		AddTextLine(FString::Printf(TEXT("%s / %s  volume %s  revision %u"), *UEnum::GetValueAsString(Policy.Mode), *UEnum::GetValueAsString(Policy.Priority), *GetNameSafe(Policy.Region), Areas ? Areas->GetLinkRevision() : 0));
 		if (Follow && Follow->GetPath().IsValid())

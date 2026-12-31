@@ -34,25 +34,7 @@ UE_TRACE_EVENT_FIELD(uint8, Provider)
 UE_TRACE_EVENT_FIELD(uint8, Complete)
 UE_TRACE_EVENT_END()
 
-FNavPathSharedPtr FMaxNavResult::TakePath()
-{
-	if (SurfacePath.IsValid())
-	{
-		return MoveTemp(SurfacePath);
-	}
-	auto Path = MakeShared<FNavigationPath, ESPMode::ThreadSafe>();
-	Path->GetPathPoints() = MoveTemp(Points);
-	Path->SetIsPartial(!bComplete);
-	Path->MarkReady();
-	return Path;
-}
-
-bool FMaxNavResult::Reached(const FMaxNavRequest& Request) const
-{
-	return bComplete && !Points.IsEmpty() && FVector::DistSquared(Points.Last().Location, Request.Goal) <= FMath::Square(FMath::Max(0., Request.Tolerance));
-}
-
-FMaxNavPolicy FMaxNavRoutePlanner::Resolve(const UWorld& World, const FVector& Feet, int32 AgentIndex)
+FMaxNavPolicy FMaxNavPolicy::Resolve(const UWorld& World, const FVector& Feet, int32 AgentIndex)
 {
 	const auto* Settings = GetDefault<UMaxNavProjectSettings>();
 	const auto* Level = UMaxNavigationSourceData::Find(&World);
@@ -116,35 +98,32 @@ FMaxNavPolicy FMaxNavRoutePlanner::Resolve(const UWorld& World, const FVector& F
 	return Result;
 }
 
-FMaxNavResult FMaxNavRoutePlanner::Select(const FMaxNavPolicy& Policy, const FMaxNavRequest& Query, const FSearch& Graph, const FSearch& Mesh)
+FMaxNavLeg FMaxNavGraph::Select(const FMaxNavPolicy& Policy, const FPathFindingQueryData& Query, const FMaxNavConstraints& Constraints, FSearch Graph, FSearch Mesh)
 {
-	const bool Hybrid = Policy.Mode == EMaxRouteMode::Hybrid;
-	const bool MeshFirst = Policy.Mode == EMaxRouteMode::Recast || (Hybrid && Policy.Priority == EMaxRoutePriority::RecastFirst);
-	FMaxNavResult R = MeshFirst ? Mesh(Query) : Graph(Query);
-	R.bComplete = R.Reached(Query);
-	if (Hybrid && !R.bComplete)
+	const bool bHybrid = Policy.Mode == EMaxRouteMode::Hybrid;
+	const bool bMeshFirst = Policy.Mode == EMaxRouteMode::Recast || (bHybrid && Policy.Priority == EMaxRoutePriority::RecastFirst);
+	auto Try = [&](bool bMesh)
 	{
-		FMaxNavResult Other = MeshFirst ? Graph(Query) : Mesh(Query);
-		Other.bComplete = Other.Reached(Query);
-		if (Other.bComplete || (R.Points.IsEmpty() && Query.bAllowPartial))
+		FMaxNavLeg Leg = bMesh ? Mesh(Query, Constraints) : Graph(Query, Constraints);
+		Leg.bComplete = Leg.Reached(Query);
+		if (Leg.Cost > Query.CostLimit || (!Leg.bComplete && !Query.bAllowPartialPaths))
 		{
-			R = MoveTemp(Other);
+			Leg = {};
 		}
-		R.bFallback = true;
-	}
-	if (!R.bComplete && !Query.bAllowPartial)
+		return Leg;
+	};
+
+	auto Result = Try(bMeshFirst);
+	if (bHybrid && !Result.bComplete)
 	{
-		const bool TriedFallback = R.bFallback;
-		R = {};
-		R.bFallback = TriedFallback;
+		auto Other = Try(!bMeshFirst);
+		if (Other.bComplete || Result.GetPoints().IsEmpty())
+		{
+			Result = MoveTemp(Other);
+		}
+		Result.bFallback = true;
 	}
-	R.RequestedGoal = Query.Goal;
-	R.AcceptanceRadius = Query.Tolerance;
-	if (R.Segments.IsEmpty() && !R.Points.IsEmpty())
-	{
-		R.Segments.Add({0, R.Points.Num() - 1, R.bUsedRecast});
-	}
-	return R;
+	return Result;
 }
 
 namespace
@@ -176,7 +155,7 @@ bool Project(const ARecastNavMesh& Mesh, FVector P, FVector& Out, FSharedConstNa
 
 } // namespace
 
-int32 FMaxNavRoutePlanner::BuildTransitions(UMaxNavigationSourceData& Level)
+int32 FMaxNavPolicy::BuildTransitions(UMaxNavigationSourceData& Level)
 {
 	auto* Mesh = MeshFor(*Level.GetWorld(), 0);
 	if (!Mesh)
@@ -215,187 +194,131 @@ int32 FMaxNavRoutePlanner::BuildTransitions(UMaxNavigationSourceData& Level)
 	return Added;
 }
 
-FMaxNavResult FMaxNavRoutePlanner::FindWithProviders(UWorld& World, const FMaxNavRequest& Query, const IMaxNavPathProvider& Graph, const IMaxNavPathProvider& Mesh, FBlocked Blocked)
-{
-	return Find(World, Query, [&Graph](const FMaxNavRequest& R)
-	            { return Graph.Search(R); }, MoveTemp(Blocked), [&Mesh](const FMaxNavRequest& R)
-	            { return Mesh.Search(R); }, [&Mesh](const FVector& In, FVector& Out)
-	            { return Mesh.ProjectFloor(In, Out); });
-}
-
-FMaxNavResult FMaxNavRoutePlanner::Find(UWorld& World, const FMaxNavRequest& Query, FSearch Graph, FBlocked Blocked, FSearch SurfaceProvider, TFunction<bool(const FVector&, FVector&)> ProjectFloor)
-{
-	return FindInternal(World, Query, MoveTemp(Graph), false, MoveTemp(Blocked), MoveTemp(SurfaceProvider), MoveTemp(ProjectFloor));
-}
-
-FMaxNavResult FMaxNavRoutePlanner::FindInternal(UWorld& World, const FMaxNavRequest& Query, FSearch Graph, bool bNativeGraph, FBlocked Blocked, FSearch SurfaceProvider, TFunction<bool(const FVector&, FVector&)> ProjectFloor)
+FMaxNavLeg FMaxNavGraph::Plan(const AMaxNavigationData& Nav, UWorld* World, const FNavAgentProperties& Agent, const FPathFindingQuery& Query, const FPathFindingQueryData& Request, const FMaxNavConstraints& Constraints, const FMaxNavTraversalData& Areas, uint32 MoveId, int32* TestVisited) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(MaxNavigation_FindRoute);
-	check(IsInGameThread());
-	if (!FMath::IsFinite(Query.Tolerance) || Query.Tolerance < 0. || Query.Start.ContainsNaN() || Query.Goal.ContainsNaN() || Query.AgentIndex < 0 || Query.AgentIndex >= 16)
+	const bool bLive = World && !bStreaming;
+	const auto PolicyAt = [&](const FVector& Feet)
 	{
-		return {};
-	}
-	const auto* Level = UMaxNavigationSourceData::Find(&World);
-	const auto* Obstacles = AMaxNavigationData::ForAgent(&World, Query.AgentIndex);
-	auto Excluded = [&](FVector A, FVector B, bool Leave)
-	{
-		return (Blocked && Blocked(A, B, Leave)) || (Obstacles && Obstacles->IsBlocked(A, B, Leave, Query.Filter));
+		return bLive && !Zones.IsEmpty() ? FMaxNavPolicy::Resolve(*World, Feet, AgentIndex) : Resolve(Feet);
 	};
-	auto* Mesh = MeshFor(World, Query.AgentIndex);
-	const bool HasVolumes = bool(TActorIterator<AMaxNavigationVolume>(&World));
-	auto Valid = [&](const FMaxNavResult& Result, bool bChecked = false)
+	const auto Policy = PolicyAt(Request.StartLocation);
+	if (TestVisited && Policy.Mode == EMaxRouteMode::Waypoints && Zones.IsEmpty() && Handoffs.IsEmpty() &&
+		Request.CostLimit == TNumericLimits<double>::Max())
 	{
-		// Native A* and its endpoint connectors already checked modifiers with the correct
-		// directed link flags. Checking again as plain world segments loses the link area.
-		if (bChecked && !HasVolumes)
+		auto Probe = Route(Request, Constraints, World, Areas, true);
+		*TestVisited = Probe.Info.Visited;
+		return Probe;
+	}
+
+	const FMaxGraphQueryFilter Filter(Areas, Request.QueryFilter);
+	const UObject* Owner = World ? Query.Owner.Get() : nullptr;
+	uint32 Attempt = 0;
+	auto Validate = [&](FMaxNavLeg Leg, bool bMesh, uint64 Start) -> FMaxNavLeg
+	{
+		const auto& Path = Leg.GetPoints();
+		if (TestVisited)
 		{
-			return true;
+			*TestVisited += Leg.Info.Visited;
 		}
-		for (int32 I = 1; I < Result.Points.Num(); ++I)
+		// Waypoint edges have already passed the directional area and smart-link checks.
+		for (int32 I = 1; (bMesh || !Zones.IsEmpty()) && I < Path.Num(); ++I)
 		{
-			const FVector A = Result.Points[I - 1].Location, B = Result.Points[I].Location;
-			if (!bChecked && Excluded(A, B, I == 1 && A.Equals(Query.Start, 1.)))
+			const FVector A = Path[I - 1].Location;
+			const FVector B = Path[I].Location;
+			if (bMesh && Filter.Blocked(A, B, I == 1 && A.Equals(Request.StartLocation, 1.)))
 			{
-				return false;
+				return {};
 			}
-			if (HasVolumes)
+			if (!Zones.IsEmpty())
 			{
-				const int32 N = FMath::Max(1, FMath::CeilToInt(FVector::Distance(A, B) / 30.));
-				for (int32 J = 0; J < N; ++J)
+				const int32 Count = FMath::Max(1, FMath::CeilToInt(FVector::Distance(A, B) / 30.));
+				for (int32 J = 0; J < Count; ++J)
 				{
-					const auto Policy = Resolve(World, FMath::Lerp(A, B, (J + .5) / N), Query.AgentIndex);
-					if ((Result.bUsedRecast && Policy.Mode == EMaxRouteMode::Waypoints) ||
-					    (!Result.bUsedRecast && Policy.Mode == EMaxRouteMode::Recast))
+					const auto Mode = PolicyAt(FMath::Lerp(A, B, (J + .5) / Count)).Mode;
+					if (Mode == (bMesh ? EMaxRouteMode::Waypoints : EMaxRouteMode::Recast))
 					{
-						return false;
+						return {};
 					}
 				}
 			}
 		}
-		return true;
-	};
-	uint32 Attempt = 0;
-	auto Report = [&](const FMaxNavResult& Result, uint64 Start, bool MeshAttempt)
-	{
-		++Attempt;
-		TRACE_COUNTER_INCREMENT(MaxNavAttempts);
-		UE_TRACE_LOG(MaxNavigation, Route, MaxNavigationChannel)
-		    << Route.Cycle(Start) << Route.EndCycle(FPlatformTime::Cycles64()) << Route.World(World.GetUniqueID())
-		    << Route.Agent(Query.Owner ? Query.Owner->GetUniqueID() : 0) << Route.Move(Query.MoveId)
-		    << Route.Attempt(Attempt) << Route.Count(Result.Points.Num()) << Route.Provider(MeshAttempt ? 1 : 0)
-		    << Route.Complete(Result.bComplete ? 1 : 0);
-		if (Query.Owner)
+		if (World)
 		{
-			UE_VLOG(Query.Owner, LogMaxNavigation, Verbose, TEXT("Move %u attempt %u %s points=%d complete=%d"), Query.MoveId, Attempt, MeshAttempt ? TEXT("Mesh") : TEXT("Graph"), Result.Points.Num(), Result.bComplete);
-		}
-	};
-	auto Points = [&](const FMaxNavRequest& Q) -> FMaxNavResult
-	{
-		const uint64 Start = FPlatformTime::Cycles64();
-		FMaxNavResult R;
-		if (Graph)
-		{
-			R = Graph(Q);
-		}
-		else if (const auto* Provider = Cast<AMaxNavigationData>(Mesh))
-		{
-			TSharedPtr<const FMaxNavTraversalData> LocalAreas;
-			// Explicit planner callers share the registered graph, including streaming seams.
-			if (const auto View = Provider->Read(&LocalAreas))
+			++Attempt;
+			TRACE_COUNTER_INCREMENT(MaxNavAttempts);
+			UE_TRACE_LOG(MaxNavigation, Route, MaxNavigationChannel)
+				<< Route.Cycle(Start) << Route.EndCycle(FPlatformTime::Cycles64()) << Route.World(World->GetUniqueID())
+				<< Route.Agent(Owner ? Owner->GetUniqueID() : 0) << Route.Move(MoveId)
+				<< Route.Attempt(Attempt) << Route.Count(Path.Num()) << Route.Provider(bMesh ? 1 : 0)
+				<< Route.Complete(Leg.bComplete ? 1 : 0);
+			if (Owner)
 			{
-				TSet<int32> Denied;
-				View->DeniedLinks(Q.Owner, Denied);
-				auto Local = Q;
-				if (Q.DeniedLinks)
-				{
-					Denied.Append(*Q.DeniedLinks);
-				}
-				Local.DeniedLinks = &Denied;
-				const auto Hazards = Provider->ActiveHazards;
-				if (Hazards && Local.Hazards.IsEmpty())
-				{
-					Local.Hazards = MakeArrayView(*Hazards);
-				}
-				R = View->Route(Local, &World, *LocalAreas, Blocked ? &Blocked : nullptr);
+				UE_VLOG(Owner, LogMaxNavigation, Verbose, TEXT("Move %u attempt %u %s points=%d complete=%d"), MoveId, Attempt, bMesh ? TEXT("Mesh") : TEXT("Graph"), Path.Num(), Leg.bComplete);
 			}
 		}
-		if (!Valid(R, bNativeGraph || !Graph))
-		{
-			R = {};
-		}
-		Report(R, Start, false);
-		return R;
+		return Leg;
 	};
-	auto RawSurface = [&](const FMaxNavRequest& Q) -> FMaxNavResult
-	{
-		FVector Start, Goal;
-		if (!Mesh || !Project(*Mesh, Q.Start, Start, Q.Filter, Q.Owner) || !Project(*Mesh, Q.Goal, Goal, Q.Filter, Q.Owner))
-		{
-			return {};
-		}
-		FPathFindingQuery Path(Q.Owner ? Q.Owner : &World, *Mesh, Start, Goal);
-		Path.SetAllowPartialPaths(Q.bAllowPartial);
-		if (Q.Filter)
-		{
-			Path.QueryFilter = Q.Filter;
-		}
-		const auto Found = AMaxNavigationData::SearchSurface(Mesh->GetConfig(), Path);
-		if (!Found.IsSuccessful() || !Found.Path.IsValid())
-		{
-			return {};
-		}
-		FMaxNavResult R;
-		R.Points = Found.Path->GetPathPoints();
-		R.Cost = Found.Path->GetCost();
-		R.bComplete = !Found.Path->IsPartial();
-		R.bUsedRecast = true;
-		R.SurfacePath = Found.Path;
-		return Valid(R) ? R : FMaxNavResult{};
-	};
-	auto Surface = [&](const FMaxNavRequest& Q)
+
+	auto Points = [&](const FPathFindingQueryData& Part, const FMaxNavConstraints& Options)
 	{
 		const uint64 Start = FPlatformTime::Cycles64();
-		auto Result = SurfaceProvider ? SurfaceProvider(Q) : RawSurface(Q);
-		Result.bUsedRecast = true;
-		if (SurfaceProvider && !Valid(Result))
-		{
-			Result = {};
-		}
-		Report(Result, Start, true);
-		return Result;
+		return Validate(Route(Part, Options, World, Areas), false, Start);
 	};
-	auto Direct = Select(Resolve(World, Query.Start, Query.AgentIndex), Query, Points, Surface);
-	if (Direct.bComplete || (!Mesh && !ProjectFloor) || !Level || Level->Transitions.IsEmpty())
+	auto Surface = [&](const FPathFindingQueryData& Part, const FMaxNavConstraints&) -> FMaxNavLeg
+	{
+		const uint64 Start = FPlatformTime::Cycles64();
+		// A rejected candidate must not overwrite the caller's active path on repath.
+		FPathFindingQuery Raw = Query;
+		static_cast<FPathFindingQueryData&>(Raw) = Part;
+		Raw.PathInstanceToFill.Reset();
+		if (bLive && (!Project(Nav, Part.StartLocation, Raw.StartLocation, Part.QueryFilter, Owner) ||
+			(Part.bRequireNavigableEndLocation && !Project(Nav, Part.EndLocation, Raw.EndLocation, Part.QueryFilter, Owner))))
+		{
+			return Validate({}, true, Start);
+		}
+		const auto Native = AMaxNavigationData::SearchSurface(Agent, Raw);
+		FMaxNavLeg Result;
+		if (Native.IsSuccessful() && Native.Path)
+		{
+			Result.SurfacePath = Native.Path;
+			Result.bUsedRecast = true;
+			Result.bComplete = !Native.Path->IsPartial();
+			Result.Cost = Native.Path->GetCost();
+		}
+		return Validate(MoveTemp(Result), true, Start);
+	};
+
+	auto Direct = Select(Policy, Request, Constraints, Points, Surface);
+	if (Direct.bComplete || Handoffs.IsEmpty())
 	{
 		return Direct;
 	}
 
-	// A vertex is a real handoff, not a polygon ref. Re-project after tile rebuilds.
-	TArray<FMaxNavGraph::FPortal> Portals;
-	for (const auto& T : Level->Transitions)
+	TArray<FPortal> Portals;
+	for (auto Portal : Handoffs)
 	{
-		const auto* P = Level->NavigationPoints.FindByPredicate([&](const auto& N)
-		                                                        { return N && N->NodeId == T.Point; });
-		FVector Floor;
-		if (P && (ProjectFloor ? ProjectFloor(T.Surface, Floor) : Project(*Mesh, T.Surface, Floor, Query.Filter, Query.Owner)) && !Floor.ContainsNaN() && FMath::Abs((*P)->Location.Z - Floor.Z) < 45. &&
-		    FVector::DistSquared2D((*P)->Location, Floor) <= FMath::Square(150.) && !Excluded((*P)->Location, Floor, false))
+		FNavLocation Floor;
+		const bool bFound = bLive ? Project(Nav, Portal.Floor, Floor.Location, Request.QueryFilter, Owner) :
+			Nav.ARecastNavMesh::ProjectPoint(Portal.Floor, Floor, FVector(32, 32, 40), Request.QueryFilter, nullptr);
+		if (bFound && !Floor.Location.ContainsNaN() && FMath::Abs(Floor.Location.Z - Portal.Location.Z) < 45. &&
+			FVector::DistSquared2D(Floor.Location, Portal.Location) <= FMath::Square(150.) &&
+			!Filter.Blocked(Portal.Location, Floor.Location, false))
 		{
-			Portals.Add({(*P)->Location, (*P)->Address, Floor, T.bEnterMesh, T.bLeaveMesh});
+			Portal.Floor = Floor.Location;
+			Portals.Add(Portal);
 		}
 	}
-
-	return FMaxNavGraph::Compose(Query, Resolve(World, Query.Start, Query.AgentIndex), MoveTemp(Direct), Portals, Points, Surface);
+	return Compose(Request, Constraints, Policy, MoveTemp(Direct), Portals, Points, Surface);
 }
 
-FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPolicy& Policy, FMaxNavResult Direct,
-                                       const TArray<FPortal>& Portals, const FMaxNavRoutePlanner::FSearch& Points,
-                                       const FMaxNavRoutePlanner::FSearch& Surface)
+
+FMaxNavLeg FMaxNavGraph::Compose(const FPathFindingQueryData& Query, const FMaxNavConstraints& Constraints, const FMaxNavPolicy& Policy, FMaxNavLeg Direct, const TArray<FPortal>& Portals, FSearch Points, FSearch Surface)
 {
 	// Search both endpoints of each portal. An improvement in route cost may reopen a destination.
 	struct FState
 	{
-		FMaxNavResult Route;
+		FMaxNavLeg Route;
 		FVector Feet;
 		bool Mesh;
 		bool Closed = false;
@@ -407,7 +330,7 @@ FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPo
 	{
 		if ((UseMesh && Policy.Mode != EMaxRouteMode::Waypoints) || (!UseMesh && Policy.Mode != EMaxRouteMode::Recast))
 		{
-			Open.Add({{}, Query.Start, UseMesh});
+			Open.Add({{}, Query.StartLocation, UseMesh});
 		}
 	}
 	while (true)
@@ -425,23 +348,23 @@ FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPo
 			return Direct;
 		}
 		Open[Best].Closed = true;
-		const auto Current = Open[Best];
+		const auto Current = MoveTemp(Open[Best]);
 		auto Request = Query;
-		Request.Start = Current.Feet;
-		Request.bAllowPartial = false;
-		auto Try = [&](FMaxNavRequest Q)
+		Request.StartLocation = Current.Feet;
+		Request.bAllowPartialPaths = false;
+		Request.CostLimit -= Current.Route.Cost;
+		auto Try = [&](const FPathFindingQueryData& Q, const FMaxNavConstraints& Options)
 		{
-			FMaxNavResult R = Current.Mesh ? Surface(Q) : Points(Q);
+			FMaxNavLeg R = Current.Mesh ? Surface(Q, Options) : Points(Q, Options);
 			if (!R.Reached(Q))
 			{
-				return FMaxNavResult{};
+				return FMaxNavLeg{};
 			}
 			auto Prefix = Current.Route;
-			Prefix.RequestedGoal = Query.Goal;
-			Prefix.AcceptanceRadius = Query.Tolerance;
+			const auto& Path = R.GetPoints();
 			Prefix.bFallback = Direct.bFallback;
 			// A repeated seam must carry the outgoing smart-link ID exactly once.
-			if (!Prefix.Points.IsEmpty() && R.Points[0].Location.Equals(Prefix.Points.Last().Location, .01))
+			if (!Prefix.Points.IsEmpty() && Path[0].Location.Equals(Prefix.Points.Last().Location, .01))
 			{
 				Prefix.Points.Pop();
 				if (!Prefix.CumulativeCosts.IsEmpty())
@@ -449,8 +372,7 @@ FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPo
 					Prefix.CumulativeCosts.Pop();
 				}
 			}
-			const int32 First = Prefix.Points.Num();
-			Prefix.Points.Append(R.Points);
+			Prefix.Points.Append(Path);
 			if (Prefix.Info.Source.IsNone())
 			{
 				Prefix.Info.Source = R.Info.Source;
@@ -458,19 +380,18 @@ FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPo
 			Prefix.Info.Destination = R.Info.Destination;
 			Prefix.Info.bDanger |= R.Info.bDanger;
 			Prefix.Info.Visited += R.Info.Visited;
-			for (int32 K = 0; K < R.Points.Num(); ++K)
+			for (int32 K = 0; K < Path.Num(); ++K)
 			{
 				const double LegCost = R.CumulativeCosts.IsValidIndex(K) ? R.CumulativeCosts[K] :
-					(R.SurfacePath ? R.Cost - R.SurfacePath->GetCostFromIndex(K) : R.Cost * K / FMath::Max(1, R.Points.Num() - 1));
+					(R.SurfacePath ? R.Cost - R.SurfacePath->GetCostFromIndex(K) : R.Cost * K / FMath::Max(1, Path.Num() - 1));
 				Prefix.CumulativeCosts.Add(Prefix.Cost + LegCost);
 			}
-			Prefix.Segments.Add({First, Prefix.Points.Num() - 1, Current.Mesh});
 			Prefix.bComplete = true;
 			Prefix.Cost += R.Cost;
 			Prefix.bUsedRecast |= Current.Mesh;
 			return Prefix;
 		};
-		if (auto Final = Try(Request); Final.bComplete)
+		if (auto Final = Try(Request, Constraints); Final.bComplete)
 		{
 			return Final;
 		}
@@ -483,17 +404,22 @@ FMaxNavResult FMaxNavGraph::Compose(const FMaxNavRequest& Query, const FMaxNavPo
 				continue;
 			}
 			auto Leg = Request;
-			Leg.Goal = Current.Mesh ? T.Floor : T.Location;
-			Leg.Exact = Current.Mesh ? NAME_None : T.Address;
-			if (auto Prefix = Try(Leg); Prefix.bComplete)
+			Leg.EndLocation = Current.Mesh ? T.Floor : T.Location;
+			auto Options = Constraints;
+			Options.Exact = Current.Mesh ? NAME_None : T.Address;
+			if (auto Prefix = Try(Leg, Options); Prefix.bComplete)
 			{
 				const FVector Exit = Current.Mesh ? T.Location : T.Floor;
 				if (!Prefix.Points.Last().Location.Equals(Exit, .01))
 				{
 					Prefix.Points.Emplace(Exit);
-					Prefix.CumulativeCosts.Add(Prefix.Cost + FVector::Distance(Exit, Leg.Goal));
+					Prefix.CumulativeCosts.Add(Prefix.Cost + FVector::Distance(Exit, Leg.EndLocation));
 				}
-				Prefix.Cost += FVector::Distance(Exit, Leg.Goal);
+				Prefix.Cost += FVector::Distance(Exit, Leg.EndLocation);
+				if (Prefix.Cost > Query.CostLimit)
+				{
+					continue;
+				}
 				Prefix.bComplete = false;
 				if (const auto* Seen = BestCost.Find(Key); Seen && *Seen <= Prefix.Cost)
 				{

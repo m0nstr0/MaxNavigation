@@ -5,36 +5,6 @@
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
-namespace
-{
-/** Two bounded test providers isolate portal selection from the Recast generator. */
-struct FTestFloorProvider final : IMaxNavPathProvider
-{
-	explicit FTestFloorProvider(bool Mesh) : bMesh(Mesh)
-	{
-	}
-
-	bool bMesh;
-
-	bool ProjectFloor(const FVector& In, FVector& Out) const override
-	{
-		Out = In;
-		return bMesh;
-	}
-
-	FMaxNavResult Search(const FMaxNavRequest& Request) const override
-	{
-		FMaxNavResult R;
-		R.Points.Emplace(Request.Start);
-		R.Points.Emplace(Request.Goal);
-		R.bComplete = true;
-		R.Cost = FVector::Distance(Request.Start, Request.Goal);
-		R.bUsedRecast = bMesh;
-		return R;
-	}
-};
-} // namespace
-
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaxNavRegionsTest, "Max.Navigation.Regions", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FMaxNavRegionsTest::RunTest(const FString& Parameters)
@@ -69,32 +39,14 @@ bool FMaxNavRegionsTest::RunTest(const FString& Parameters)
 	};
 	auto* Surface = Volume(800.f, 900.f, EMaxRouteMode::Recast);
 	auto* Seam = Volume(500.f, 200.f, EMaxRouteMode::Hybrid);
-	TestTrue(TEXT("Nested rule"), FMaxNavRoutePlanner::Resolve(*World, Node->Location).Region == Seam);
+	TestTrue(TEXT("Nested rule"), FMaxNavPolicy::Resolve(*World, Node->Location).Region == Seam);
 	Surface->VolumePriority = 1;
-	TestTrue(TEXT("Priority before nesting"), FMaxNavRoutePlanner::Resolve(*World, Node->Location).Region == Surface);
+	TestTrue(TEXT("Priority before nesting"), FMaxNavPolicy::Resolve(*World, Node->Location).Region == Surface);
 	Surface->VolumePriority = 0;
 	// Only the common region admits both providers. The level default covers the left end.
 	Surface->SetActorLocation(FVector(850., 0., 0.));
 	Seam->VolumePriority = 1;
-	FMaxNavRequest Q{FVector::ZeroVector, FVector(1000., 0., 0.)};
-	FTestFloorProvider Graph(false), Mesh(true);
-	auto Route = [&]()
-	{ return FMaxNavRoutePlanner::FindWithProviders(*World, Q, Graph, Mesh); };
-	TestFalse(TEXT("Strict surface requires a transition"), Route().bComplete);
-	auto& Transition = Level->Transitions.AddDefaulted_GetRef();
-	Transition.Point = Node->NodeId;
-	Transition.Surface = Node->Location;
-	Transition.bLeaveMesh = false;
-	auto Forward = Route();
-	TestTrue(TEXT("Cross graph, hybrid and surface"), Forward.bComplete && Forward.bUsedRecast);
-	TestEqual(TEXT("One seam"), Forward.Segments.Num(), 2);
-	Swap(Q.Start, Q.Goal);
-	TestFalse(TEXT("One-way transition"), Route().bComplete);
-	Transition.bLeaveMesh = true;
-	TestTrue(TEXT("Reopened in reverse"), Route().bComplete);
-	const FVector Center = Node->Location + FVector(0, 0, 50);
-	auto Blocked = [&](FVector A, FVector B, bool) { return FMath::PointDistToSegmentSquared(Center, A, B) < 4900.; };
-	TestFalse(TEXT("Hard boundary blocks all providers"), FMaxNavRoutePlanner::FindWithProviders(*World, Q, Graph, Mesh, Blocked).bComplete);
+	TestEqual(TEXT("Hybrid seam"), FMaxNavPolicy::Resolve(*World, Node->Location).Mode, EMaxRouteMode::Hybrid);
 	World->DestroyWorld(false);
 	return true;
 }

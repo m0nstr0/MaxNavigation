@@ -5,6 +5,11 @@
 #include "Engine/Level.h"
 #include "GameFramework/WorldSettings.h"
 #include "AIController.h"
+#include "EnvironmentQuery/EnvQuery.h"
+#include "EnvironmentQuery/EnvQueryManager.h"
+#include "EnvironmentQuery/EnvQueryOption.h"
+#include "EnvironmentQuery/Generators/EnvQueryGenerator_SimpleGrid.h"
+#include "EnvironmentQuery/Tests/EnvQueryTest_Pathfinding.h"
 #include "Components/BoxComponent.h"
 #include "Components/SphereComponent.h"
 #include "NavAreas/NavArea_Obstacle.h"
@@ -52,7 +57,7 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 		const bool bOff = Case == 3;
 		const bool bUseGraph = bMarked && !bOff && Case != 5;
 		UWorld::InitializationValues Options;
-		Options.CreateNavigation(!bDeferred).CreateAISystem(false).AllowAudioPlayback(false).ShouldSimulatePhysics(false);
+		Options.CreateNavigation(!bDeferred).CreateAISystem(Case == 1).AllowAudioPlayback(false).ShouldSimulatePhysics(false);
 		UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, NAME_None, nullptr, true, ERHIFeatureLevel::Num, &Options, true);
 		auto* WS = World->GetWorldSettings();
 		auto* Original = WS->GetNavigationSystemConfig();
@@ -115,11 +120,71 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 				{
 					FPathFindingQuery Query(WS, *Data, FVector::ZeroVector, FVector(500, 0, 0));
 					Query.SetAllowPartialPaths(false);
+#if WITH_EDITOR
+					// A scripted property edit with no mode or region volume must affect the next query.
+					if (Case == 1)
+					{
+						auto* Source = UMaxNavigationSourceData::Find(World);
+						Source->NavigationMode = EMaxRouteMode::Hybrid;
+						Source->HybridPriority = EMaxRoutePriority::RecastFirst;
+						FPropertyChangedEvent Edit(FindFProperty<FProperty>(Source->GetClass(), GET_MEMBER_NAME_CHECKED(UMaxNavigationSourceData, HybridPriority)));
+						Source->PostEditChangeProperty(Edit);
+						const auto Switched = System->FindPathSync(Agent, Query);
+						auto* Route = Switched.Path ? Switched.Path->CastPath<FMaxNavigationPath>() : nullptr;
+						TestTrue(TEXT("No surface tiles, Recast-first policy falls back immediately"), Route && Route->bFallback);
+						Source->NavigationMode = EMaxRouteMode::Waypoints;
+						Source->HybridPriority = EMaxRoutePriority::Inherit;
+						Source->PostEditChangeProperty(Edit);
+					}
+#endif
+					// Editing graph policy invalidates old routes. Acquire the active path after the edit.
 					const auto Path = System->FindPathSync(Agent, Query);
 					bSentinel = Path.IsSuccessful() && Path.Path && Path.Path->GetPathPoints().Num() == 3 && Path.Path->GetPathPoints()[1].Location == FVector(77, 12, 3);
 					TestTrue(TEXT("Sync dispatch"), bSentinel);
+					int32 Visited = 0;
+					auto Probe = Query;
+					Probe.SetPathInstanceToUpdate(Path.Path);
+					TestTrue(TEXT("TestPathSync finds the directed endpoint"), System->TestPathSync(Probe, EPathFindingMode::Regular, &Visited));
+					TestTrue(TEXT("Probe visits nodes without rewriting supplied path"), Visited > 0 && Path.Path && Path.Path->GetPathPoints().Num() == 3);
+					Probe.CostLimit = 25.;
+					TestFalse(TEXT("Cost-limited existence query"), System->TestPathSync(Probe));
+					TestTrue(TEXT("Rejected probe leaves active path ready"), Path.Path && Path.Path->IsValid());
+					UEnvQuery* GridQuery = nullptr;
+					auto* Manager = UEnvQueryManager::GetCurrent(World);
+					auto GridHasEndpoint = [&]()
+					{
+						if (!Manager || !GridQuery)
+						{
+							return false;
+						}
+						const auto Answer = Manager->RunInstantQuery(FEnvQueryRequest(GridQuery, WS), EEnvQueryRunMode::AllMatching);
+						TArray<FVector> Locations;
+						if (Answer && Answer->IsSuccessful())
+						{
+							Answer->GetAllAsLocations(Locations);
+						}
+						return Locations.ContainsByPredicate([&](const FVector& Item) { return Item.Equals(Query.EndLocation, 1.); });
+					};
+					if (Case == 1)
+					{
+						TestNotNull(TEXT("Stock EQS manager"), Manager);
+						GridQuery = NewObject<UEnvQuery>(World);
+						auto* Option = NewObject<UEnvQueryOption>(GridQuery);
+						GridQuery->GetOptionsMutable().Add(Option);
+						auto* Grid = NewObject<UEnvQueryGenerator_SimpleGrid>(GridQuery);
+						Grid->GridSize.DefaultValue = 500.f;
+						Grid->SpaceBetween.DefaultValue = 250.f;
+						Grid->ProjectionData.TraceMode = EEnvQueryTrace::Navigation;
+						Option->Generator = Grid;
+						auto* Exists = NewObject<UEnvQueryTest_Pathfinding>(GridQuery);
+						Exists->TestPurpose = EEnvTestPurpose::Filter;
+						Exists->BoolValue.DefaultValue = true;
+						Option->Tests.Add(Exists);
+						TestTrue(TEXT("Stock EQS projected grid reaches endpoint without tiles"), GridHasEndpoint());
+					}
 					TestEqual(TEXT("No active tiles"), CastChecked<ARecastNavMesh>(Data)->GetNumActiveTiles(), 0);
 					FPathFindingQuery Back(WS, *Data, FVector(500, 0, 0), FVector::ZeroVector);
+					TestFalse(TEXT("No reverse probe"), System->TestPathSync(Back));
 					TestFalse(TEXT("No reverse path"), System->FindPathSync(Agent, Back).IsSuccessful());
 					auto Done = MakeShared<int32>(0);
 					auto Callback = FNavPathQueryDelegate::CreateLambda([Done](uint32 Id, ENavigationQueryResult::Type Status, FNavPathSharedPtr Answer)
@@ -144,9 +209,18 @@ bool FMaxNavIntegrationTest::RunTest(const FString& Params)
 					Barrier->SetCanEverAffectNavigation(true);
 					Barrier->RegisterComponent();
 					Flush();
+					TestFalse(TEXT("TestPathSync obeys dynamic obstacle"), System->TestPathSync(Query));
+					if (GridQuery)
+					{
+						TestFalse(TEXT("Stock EQS rejects obstructed route"), GridHasEndpoint());
+					}
 					TestFalse(TEXT("Dynamic exclusion changes the directed path"), System->FindPathSync(Agent, Query).IsSuccessful());
 					Barrier->DestroyComponent();
 					Flush();
+					if (GridQuery)
+					{
+						TestTrue(TEXT("Stock EQS reopens after obstacle removal"), GridHasEndpoint());
+					}
 					TestTrue(TEXT("Released exclusion restores the path"), System->FindPathSync(Agent, Query).IsSuccessful());
 					// Two filters on one provider must not change one another or rebuild topology.
 					auto* Zone = NewObject<USphereComponent>(WS);

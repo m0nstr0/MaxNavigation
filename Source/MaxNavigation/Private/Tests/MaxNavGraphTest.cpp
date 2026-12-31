@@ -41,9 +41,11 @@ bool FApproachTest::RunTest(const FString&)
 	Walls.Areas.Add({Near, Near.GetBounds(), TEXT("SameFloor"), INDEX_NONE, INDEX_NONE, 0, true});
 	Walls.Areas.Add({Far, Far.GetBounds(), TEXT("Downstairs"), INDEX_NONE, INDEX_NONE, 0, true});
 	Walls.Compile(Graph);
-	FMaxNavRequest Q{Graph.Positions[0], Graph.Positions[2], Graph.Names[2]};
-	Q.bAllowPartial = true;
-	const auto Prefix = Graph.Route(Q, nullptr, Walls);
+	FPathFindingQueryData Q(nullptr, Graph.Positions[0], Graph.Positions[2], nullptr, 0, false);
+	FMaxNavConstraints Constraints;
+	Constraints.Exact = Graph.Names[2];
+	Q.bAllowPartialPaths = true;
+	const auto Prefix = Graph.Route(Q, Constraints, nullptr, Walls);
 	TestTrue(TEXT("Approach the door on this floor"), !Prefix.bComplete && Prefix.Points.Num() == 2 &&
 		Prefix.Points.Last().Location == Graph.Positions[1] && Prefix.Info.Barrier == TEXT("SameFloor"));
 	return true;
@@ -62,28 +64,30 @@ bool FDirectedTest::RunTest(const FString&)
 	Graph.Outgoing[3].Add({2});
 	Prepare(Graph);
 	FMaxNavTraversalData Clear;
-	FMaxNavRequest Q{Graph.Positions[0], Graph.Positions[2], Graph.Names[2]};
-	TestTrue(TEXT("Shortest directed path"), Graph.Route(Q, nullptr, Clear).Cost == 400.);
+	FPathFindingQueryData Q(nullptr, Graph.Positions[0], Graph.Positions[2], nullptr, 0, false);
+	FMaxNavConstraints Constraints;
+	Constraints.Exact = Graph.Names[2];
+	TestTrue(TEXT("Shortest directed path"), Graph.Route(Q, Constraints, nullptr, Clear).Cost == 400.);
 	TestFalse(TEXT("Asymmetric reachability"), Graph.CanReach(2, 0));
-	TestEqual(TEXT("Flood reaches both arms"), Graph.Reachable(Q, nullptr, Clear).CountSetBits(), 4);
+	TestEqual(TEXT("Flood reaches both arms"), Graph.Reachable(Q, Constraints, nullptr, Clear).CountSetBits(), 4);
 	TArray<FSphere> Dangers{FSphere(Graph.Positions[1], 25.)};
-	Q.Hazards = MakeArrayView(Dangers);
-	const auto Safe = Graph.Route(Q, nullptr, Clear);
+	Constraints.Hazards = MakeArrayView(Dangers);
+	const auto Safe = Graph.Route(Q, Constraints, nullptr, Clear);
 	TestTrue(TEXT("Avoid a dangerous arm"), Safe.bComplete && Safe.Points.Num() == 3 && Safe.Points[1].Location.Equals(Graph.Positions[3]));
 	Dangers.Emplace(Graph.Positions[3], 25.);
-	Q.Hazards = MakeArrayView(Dangers);
-	const auto Forced = Graph.Route(Q, nullptr, Clear);
+	Constraints.Hazards = MakeArrayView(Dangers);
+	const auto Forced = Graph.Route(Q, Constraints, nullptr, Clear);
 	TestTrue(TEXT("Use a hazardous path only as a last resort"), Forced.bComplete && Forced.Info.bDanger && Forced.Cost == 400.);
-	Q.Hazards = {};
-	Q.bAllowPartial = true;
+	Constraints.Hazards = {};
+	Q.bAllowPartialPaths = true;
 	FMaxNavTraversalData Walls;
 	const FAreaNavModifier Door(FVector(10, 250, 120), FTransform(FVector(320,0,0)), nullptr);
 	Walls.Areas.Add({Door, Door.GetBounds(), TEXT("Door"), INDEX_NONE, INDEX_NONE, 0, true});
 	Walls.Compile(Graph);
-	const auto Prefix = Graph.Route(Q, nullptr, Walls);
+	const auto Prefix = Graph.Route(Q, Constraints, nullptr, Walls);
 	TestTrue(TEXT("Blocked door returns reachable approach"), !Prefix.bComplete && Prefix.Points.Num() == 2 && Prefix.Info.Barrier == TEXT("Door"));
-	TestEqual(TEXT("Flood respects cached closure"), Graph.Reachable(Q, nullptr, Walls).CountSetBits(), 3);
-	TestTrue(TEXT("No bleed into unobstructed graph"), Graph.Route(Q, nullptr, Clear).bComplete);
+	TestEqual(TEXT("Flood respects cached closure"), Graph.Reachable(Q, Constraints, nullptr, Walls).CountSetBits(), 3);
+	TestTrue(TEXT("No bleed into unobstructed graph"), Graph.Route(Q, Constraints, nullptr, Clear).bComplete);
 	return !HasAnyErrors();
 }
 
@@ -174,13 +178,16 @@ bool FGraphCorpusTest::RunTest(const FString&)
 			}
 			for (int32 End = 0; End < Count; End += FMath::Max(1, Count / 10))
 			{
-				FMaxNavRequest Q{Graph.Positions[Start], Graph.Positions[End], Graph.Names[End]};
-				if (Graph.Closest(Q.Start, FVector(10.)) != Start)
+				FPathFindingQueryData Q(nullptr, Graph.Positions[Start], Graph.Positions[End], nullptr, 0, false);
+				FMaxNavConstraints Constraints;
+				Constraints.Exact = Graph.Names[End];
+				if (Graph.Closest(Q.StartLocation, FVector(10.)) != Start)
 				{
 					continue; // A coincident start is ambiguous without an explicit source address.
 				}
-				const auto Path = Graph.Route(Q, nullptr, Clear);
-				if (Path.bComplete != Done[End] || (Path.bComplete && !FMath::IsNearlyEqual(Dist[End], Path.Cost, .01)))
+				const auto Path = Graph.Route(Q, Constraints, nullptr, Clear);
+				const auto Probe = Graph.Route(Q, Constraints, nullptr, Clear, true);
+				if (Probe.bComplete != Path.bComplete || !Probe.Points.IsEmpty() || Path.bComplete != Done[End] || (Path.bComplete && !FMath::IsNearlyEqual(Dist[End], Path.Cost, .01)))
 				{
 					AddError(FString::Printf(TEXT("%s %d -> %d: expected %.3f, got %.3f"), *Name, Start, End, Dist[End], Path.Cost));
 					return false;
